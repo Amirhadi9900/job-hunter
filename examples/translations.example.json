@@ -1,0 +1,16 @@
+{
+  "registered nurse": {
+    "fi": ["sairaanhoitaja", "lähihoitaja"],
+    "sv": "legitimerad sjuksköterska",
+    "de": ["Krankenpfleger", "Krankenpflegerin"]
+  },
+  "software engineer": {
+    "fi": "ohjelmistoinsinööri",
+    "sv": "mjukvaruingenjör",
+    "de": ["Softwareentwickler", "Softwareingenieur"]
+  },
+  "warehouse worker": {
+    "fi": "varastotyöntekijä",
+    "sv": "lagerarbetare"
+  }
+}

@@ -1,0 +1,45 @@
+# --- Python environments and caches ---
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# --- Generated job-search output (private by nature) ---
+output/
+job_tracker.json
+job_tracker*.json
+jobs_*.xlsx
+jobs_full_*.csv
+jobs_shortlist_*.csv
+top_matches_*.txt
+jobs_dashboard_*.html
+jobs_test.csv
+
+# --- Resumes and personal documents ---
+# PDFs and office documents are never needed by the repository itself.
+*.pdf
+*.doc
+*.docx
+*.odt
+*.rtf
+# Text/Markdown resumes cannot be ignored globally because README.md and
+# requirements.txt are tracked. Keep them outside the repo when possible, or
+# review `git status` carefully before every commit and push.
+
+# --- Local configuration / secrets ---
+.env
+.env.*
+translations.local.json
+
+# --- Logs and OS clutter ---
+*.log
+.DS_Store
+Thumbs.db
+desktop.ini
