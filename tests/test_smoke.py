@@ -22,7 +22,7 @@ import sys
 import tempfile
 import time
 import unittest
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -211,6 +211,115 @@ def cleaned_frame(now, profile, target_languages, extra=False, within_km=30.0):
     return df, loc
 
 
+WF_SOURCE = "wellfound"
+WF_BASE = "https://wellfound.com"
+
+
+def wf_epoch(*, hours_ago=1.0, days_ago=0.0):
+    return time.time() - float(days_ago) * 86400.0 - float(hours_ago) * 3600.0
+
+
+def wf_slug(label):
+    return re.sub(r"[^a-z0-9]+", "-", label.lower()).strip("-")
+
+
+def wf_next_data(jobs, *, role="", location="", listings_page=False):
+    """Apollo cache shaped like Wellfound's __NEXT_DATA__ page props."""
+    cache = {}
+    for index, job in enumerate(jobs):
+        jid = str(job["id"])
+        slug = job.get("slug") or wf_slug(job["title"])
+        if listings_page:
+            entry = {
+                "__typename": "JobListing",
+                "id": jid,
+                "slug": slug,
+                "title": job["title"],
+                "locationNames": list(job.get("locations") or []),
+                "acceptedRemoteLocationNames": list(job.get("accepted") or []),
+                "remote": bool(job.get("remote")),
+                "liveStartAt": job.get("ts", wf_epoch()),
+                "primaryRoleTitle": job.get("role", ""),
+            }
+            company = job.get("company")
+            if company:
+                sid = str(90000 + index)
+                cache[f"Startup:{sid}"] = {
+                    "__typename": "Startup", "id": sid,
+                    "name": company, "slug": wf_slug(company),
+                }
+                entry["startup"] = {"__ref": f"Startup:{sid}"}
+            cache[f"JobListing:{jid}"] = entry
+        else:
+            cache[f"JobListingSearchResult:{jid}"] = {
+                "__typename": "JobListingSearchResult",
+                "id": jid,
+                "slug": slug,
+                "title": job["title"],
+                "locationNames": list(job.get("locations") or []),
+                "acceptedRemoteLocationNames": list(job.get("accepted") or []),
+                "remote": bool(job.get("remote")),
+                "liveStartAt": job.get("ts", wf_epoch()),
+                "primaryRoleTitle": job.get("role", ""),
+            }
+    return json.dumps({"props": {"pageProps": {
+        "role": role, "location": location,
+        "apolloState": {"data": cache},
+    }}})
+
+
+def wf_page_html(jobs, *, role="", location="", cards="", listings_page=False):
+    return ('<!DOCTYPE html><html><body>'
+            '<script id="__NEXT_DATA__" type="application/json">'
+            + wf_next_data(jobs, role=role, location=location,
+                           listings_page=listings_page)
+            + '</script>' + cards + '</body></html>')
+
+
+def wf_company_card(company, jobs, *, slug=None, logo_only=False):
+    """Synthetic search-result card; grouped jobs share one company."""
+    slug = slug or wf_slug(company)
+    links = f'<a href="/company/{slug}"><img alt="{company} company logo"/></a>'
+    if not logo_only:
+        links += f'<a href="/company/{slug}"><h2>{company}</h2></a>'
+    job_links = "".join(
+        f'<a href="/jobs/{j["id"]}-{j.get("slug") or wf_slug(j["title"])}">'
+        f'{j["title"]}</a>'
+        for j in jobs
+    )
+    return f'<div class="mb-6 w-full">{links}{job_links}</div>'
+
+
+def wf_detail_html(*, title, company, description,
+                   locations=None, date_posted=None, remote=False,
+                   benefits=("Health insurance", "Equity")):
+    locations = locations or [
+        {"city": "Helsinki", "region": "Uusimaa", "country": "FI"}]
+    posting = {
+        "@context": "https://schema.org",
+        "@type": "JobPosting",
+        "title": title,
+        "identifier": {"@type": "PropertyValue", "value": wf_slug(title)},
+        "description": description,
+        "datePosted": date_posted or datetime.now(timezone.utc).isoformat(),
+        "hiringOrganization": {"@type": "Organization", "name": company},
+        "jobLocation": [
+            {"@type": "Place", "address": {
+                "@type": "PostalAddress",
+                "addressLocality": loc["city"],
+                "addressRegion": loc.get("region", ""),
+                "addressCountry": loc.get("country", ""),
+            }} for loc in locations
+        ],
+        "jobBenefits": list(benefits) if isinstance(benefits, (list, tuple)) else benefits,
+    }
+    if remote:
+        posting["jobLocationType"] = "TELECOMMUTE"
+    return ('<!DOCTYPE html><html><head><script type="application/ld+json">'
+            + json.dumps(posting, ensure_ascii=False)
+            + '</script></head><body></body></html>')
+
+
 class LocationAndCatalogueTests(unittest.TestCase):
     def test_catalogue_and_aliases(self):
         self.assertEqual(len(m.LOCATION_CATALOGUE), 33)
@@ -291,7 +400,8 @@ class LocationAndCatalogueTests(unittest.TestCase):
         self.assertIn("Finland", listed.stdout)
         self.assertEqual(helped.returncode, 0, helped.stderr)
         for flag in ("--resume", "--location", "--terms", "--within", "--translations",
-                     "--mark", "--no-tracker", "--list-locations"):
+                     "--mark", "--no-tracker", "--no-local", "--no-wellfound",
+                     "--list-locations"):
             self.assertIn(flag, helped.stdout)
 
 
@@ -791,7 +901,7 @@ class EndToEndOfflineTests(unittest.TestCase):
                 outdir = base / "output"
                 common = [
                     "--resume", str(resume), "--location", "Helsinki",
-                    "--terms", "registered nurse", "--sites", "none",
+                    "--terms", "registered nurse", "--sites", "none", "--no-wellfound",
                     "--within", "30", "--output-dir", str(outdir), "--results", "10",
                 ]
                 with mock.patch.object(m, "LOCAL_DELAY_SECONDS", 0), \
@@ -876,6 +986,666 @@ class EndToEndOfflineTests(unittest.TestCase):
         finally:
             if original_connectors is not None:
                 m.LOCAL_CONNECTORS["finland"] = original_connectors
+            for name, value in saved_globals.items():
+                setattr(m, name, value)
+
+
+class WellfoundConnectorTests(unittest.TestCase):
+    def setUp(self):
+        m.clear_wellfound_cache()
+
+    def tearDown(self):
+        m.clear_wellfound_cache()
+
+    def test_role_and_location_slugs(self):
+        self.assertEqual(m.wellfound_role_for_term("Senior Software Engineer"),
+                         "software-engineer")
+        self.assertEqual(m.wellfound_role_for_term("Full-Stack Developer"),
+                         "full-stack-developer")
+        self.assertEqual(m.wellfound_role_for_term("frontend developer"),
+                         "frontend-engineer")
+        self.assertEqual(m.wellfound_role_for_term("DevOps Engineer"),
+                         "devops-engineer")
+        self.assertEqual(m.wellfound_role_for_term("Senior Product Designer"),
+                         "product-designer")
+        self.assertEqual(m.wellfound_role_for_term("AI Engineer"),
+                         "artificial-intelligence-engineer")
+        self.assertIsNone(m.wellfound_role_for_term("Registered Nurse"))
+        self.assertIsNone(m.wellfound_role_for_term("registered nurses"))
+
+        def loc(value):
+            return m.parse_location_input(value)
+
+        self.assertEqual(m.wellfound_location_slug(loc("Helsinki")), "helsinki")
+        self.assertEqual(m.wellfound_location_slug(loc("St. Gallen")), "st-gallen")
+        self.assertEqual(m.wellfound_location_slug(loc("The Hague")), "the-hague")
+        self.assertEqual(m.wellfound_location_slug(loc("Finland")), "finland")
+        self.assertEqual(m.wellfound_location_slug(loc("United Kingdom")), "united-kingdom")
+        self.assertEqual(m.wellfound_country_slug(loc("United Kingdom")), "united-kingdom")
+        self.assertEqual(m.wellfound_country_slug(loc("Czech Republic")), "czech-republic")
+
+    def test_parse_page_cards_and_jobs_page_startup_refs(self):
+        fixed_ts = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc).timestamp()
+        jobs = [
+            {"id": "101", "title": "Senior Software Engineer", "locations": ["Helsinki"],
+             "ts": fixed_ts, "role": "Software Engineer"},
+            {"id": "102", "title": "Backend Developer", "locations": ["Berlin"],
+             "accepted": ["Germany"], "remote": True, "ts": fixed_ts + 60},
+            {"id": "103", "title": "Platform Engineer", "locations": ["London"],
+             "ts": fixed_ts + 120},
+            {"id": "104", "title": "Data Engineer", "locations": ["Paris"],
+             "ts": fixed_ts + 180},
+        ]
+        wrapper = ('<div class="container">'
+                   '<a href="/company/alpha">Alpha</a>'
+                   '<a href="/company/beta">Beta</a>'
+                   '<a href="/jobs/104-data-engineer">Data Engineer</a>'
+                   '</div>')
+        cards = (wf_company_card("Acme Oy", jobs[:2])
+                 + wf_company_card("Beta Labs", jobs[2:3], logo_only=True)
+                 + wrapper)
+        html = wf_page_html(jobs, role="software-engineer", location="helsinki",
+                            cards=cards)
+        page = m._parse_wellfound_page(html)
+        self.assertEqual((page["role"], page["location"]), ("software-engineer", "helsinki"))
+        self.assertEqual(len(page["jobs"]), 4)
+        by_id = {j["id"]: j for j in page["jobs"]}
+        self.assertEqual(by_id["101"]["company"], "Acme Oy")
+        self.assertEqual(by_id["102"]["company"], "Acme Oy")
+        self.assertEqual(by_id["103"]["company"], "Beta Labs")
+        self.assertEqual(by_id["104"]["company"], "")
+        self.assertEqual(by_id["101"]["url"],
+                         "https://wellfound.com/jobs/101-senior-software-engineer")
+        self.assertEqual(by_id["101"]["date_posted"], "2026-12-01")
+        self.assertEqual(by_id["101"]["locations"], ["Helsinki"])
+        self.assertEqual(by_id["101"]["primary_role"], "Software Engineer")
+        self.assertTrue(by_id["102"]["remote"])
+        self.assertEqual(by_id["102"]["accepted"], ["Germany"])
+        self.assertFalse(by_id["103"]["remote"])
+
+        # /jobs uses JobListing records with Startup references, plus logo-only rows.
+        listing_jobs = [
+            {"id": "201", "title": "Registered Nurse", "company": "Planso",
+             "locations": ["New York City"], "remote": True, "ts": fixed_ts},
+            {"id": "202", "title": "Nurse Coordinator", "locations": ["Helsinki"],
+             "ts": fixed_ts + 60},
+        ]
+        listing_cards = (
+            wf_company_card("Wrong Co", listing_jobs[:1], logo_only=True)
+            + wf_company_card("Logo Co", listing_jobs[1:], logo_only=True)
+        )
+        listing_page = m._parse_wellfound_page(wf_page_html(
+            listing_jobs, cards=listing_cards, listings_page=True))
+        self.assertEqual(listing_page["location"], "")
+        listing_by_id = {j["id"]: j for j in listing_page["jobs"]}
+        self.assertEqual(listing_by_id["201"]["company"], "Planso")
+        self.assertEqual(listing_by_id["202"]["company"], "Logo Co")
+        self.assertEqual(listing_by_id["201"]["url"],
+                         "https://wellfound.com/jobs/201-registered-nurse")
+
+    def test_role_page_filtering_detail_enrichment_and_remote_scope(self):
+        loc = m.parse_location_input("Helsinki")
+        loc.within_km = 30.0
+        jobs = [
+            {"id": "101", "title": "Senior Software Engineer", "locations": ["Helsinki"],
+             "ts": wf_epoch(hours_ago=1)},
+            {"id": "102", "title": "Software Engineer", "locations": ["Espoo"],
+             "ts": wf_epoch(hours_ago=2)},
+            {"id": "104", "title": "Software Engineer", "locations": ["Helsinki"],
+             "ts": wf_epoch(days_ago=40)},
+            {"id": "105", "title": "Software Engineer", "locations": ["Helsinki"],
+             "accepted": ["Finland"], "remote": True, "ts": wf_epoch(hours_ago=4)},
+            {"id": "106", "title": "Software Engineer", "locations": ["Helsinki"],
+             "accepted": ["United States"], "remote": True, "ts": wf_epoch(hours_ago=5)},
+            {"id": "107", "title": "Software Engineer", "locations": ["New York City"],
+             "accepted": ["Europe"], "remote": True, "ts": wf_epoch(hours_ago=6)},
+            {"id": "108", "title": "Software Engineer", "locations": ["Stockholm"],
+             "remote": True, "ts": wf_epoch(hours_ago=7)},
+            {"id": "109", "title": "Software Engineer", "locations": ["Helsinki"],
+             "accepted": ["India"], "remote": True, "ts": wf_epoch(hours_ago=8)},
+        ]
+        cards = (wf_company_card("Acme Oy", jobs[:2])
+                 + wf_company_card("Beta Labs", jobs[4:5], logo_only=True))
+        role_html = wf_page_html(jobs, role="software-engineer", location="helsinki",
+                                 cards=cards)
+        long_desc = ("Build distributed systems with Python and Kubernetes. "
+                     + "We are a growing team building developer tools. " * 6)
+        details = {
+            f"{WF_BASE}/jobs/101-senior-software-engineer": wf_detail_html(
+                title="Senior Software Engineer", company="Acme Oyj",
+                description=long_desc,
+                locations=[{"city": "Helsinki", "region": "Uusimaa", "country": "FI"}],
+                date_posted="2026-12-20T08:30:00Z",
+                benefits=["Health insurance", "Equity"]),
+            f"{WF_BASE}/jobs/102-software-engineer": wf_detail_html(
+                title="Software Engineer", company="Acme Oy",
+                description="<p>Develop backend services.</p>",
+                locations=[{"city": "Espoo", "region": "Uusimaa", "country": "FI"}]),
+            f"{WF_BASE}/jobs/105-software-engineer": wf_detail_html(
+                title="Software Engineer", company="Beta Labs",
+                description="<p>Remote role across Finland.</p>",
+                locations=[{"city": "Helsinki", "region": "Uusimaa", "country": "FI"}],
+                remote=True),
+            f"{WF_BASE}/jobs/107-software-engineer": wf_detail_html(
+                title="Software Engineer", company="Global Co",
+                description="<p>Remote across Europe.</p>",
+                locations=[{"city": "New York", "region": "NY", "country": "US"}],
+                remote=True),
+            f"{WF_BASE}/jobs/108-software-engineer": wf_detail_html(
+                title="Software Engineer", company="Nordic Co",
+                description="<p>Remote role.</p>",
+                locations=[{"city": "Stockholm", "region": "Stockholm", "country": "SE"}],
+                remote=True),
+        }
+        role_url = f"{WF_BASE}/role/l/software-engineer/helsinki"
+        requested = []
+
+        def fake_get(url):
+            requested.append(url)
+            if url == role_url:
+                return role_html
+            return details.get(url)
+
+        with mock.patch.object(m, "polite_get", side_effect=fake_get):
+            records = m.connect_wellfound("software engineer", loc, 10)
+
+        self.assertEqual(len(records), 5)
+        self.assertEqual(len(requested), 6)
+        self.assertEqual(requested[0], role_url)
+        self.assertFalse(any("/location/" in u for u in requested))
+        self.assertFalse(any(u.endswith(("/103-software-engineer", "/104-software-engineer",
+                                         "/106-software-engineer", "/109-software-engineer"))
+                             for u in requested))
+        self.assertEqual([r["job_url"].rsplit("/", 1)[-1] for r in records],
+                         ["101-senior-software-engineer", "102-software-engineer",
+                          "105-software-engineer", "107-software-engineer",
+                          "108-software-engineer"])
+        self.assertTrue(all(r["source"] == WF_SOURCE for r in records))
+        self.assertTrue(all(r["search_term"] == "software engineer" for r in records))
+        self.assertTrue(all(r["search_location"] == "Helsinki, Finland" for r in records))
+
+        first, second, third, fourth, fifth = records
+        self.assertEqual((first["title"], first["company"], first["location"],
+                          first["date_posted"]),
+                         ("Senior Software Engineer", "Acme Oyj", "Helsinki, Finland",
+                          "2026-12-20"))
+        self.assertIn("Build distributed systems with Python", first["description"])
+        self.assertIn("Benefits: Health insurance; Equity", first["description"])
+        self.assertEqual(first["is_remote"], "")
+        self.assertEqual((second["title"], second["company"], second["location"]),
+                         ("Software Engineer", "Acme Oy", "Espoo, Finland"))
+        self.assertEqual((third["company"], third["location"], third["is_remote"]),
+                         ("Beta Labs", "Helsinki, Finland", "True"))
+        self.assertIn("Remote role across Finland.", third["description"])
+        self.assertEqual((fourth["company"], fourth["location"], fourth["is_remote"]),
+                         ("Global Co", "Helsinki, Finland", "True"))
+        self.assertIn("Remote across Europe.", fourth["description"])
+        self.assertEqual((fifth["company"], fifth["location"], fifth["is_remote"]),
+                         ("Nordic Co", "Helsinki, Finland", "True"))
+
+    def test_detail_cap_cache_collect_reset_and_listing_fallback(self):
+        loc = m.parse_location_input("Helsinki")
+        jobs = [
+            {"id": "301", "title": "Software Engineer", "locations": ["Helsinki"],
+             "ts": wf_epoch(hours_ago=1)},
+            {"id": "302", "title": "Platform Engineer", "locations": ["Helsinki"],
+             "ts": wf_epoch(hours_ago=2)},
+            {"id": "303", "title": "Backend Engineer", "locations": ["Helsinki"],
+             "ts": wf_epoch(hours_ago=3)},
+            {"id": "304", "title": "Data Engineer", "locations": ["Helsinki"],
+             "ts": wf_epoch(hours_ago=4)},
+        ]
+        cards = (wf_company_card("Acme Card", jobs[:1], logo_only=True)
+                 + wf_company_card("Beta Labs", jobs[1:2], logo_only=True)
+                 + wf_company_card("Gamma Co", jobs[2:3]))
+        page_html = wf_page_html(jobs, role="software-engineer", location="helsinki",
+                                 cards=cards)
+        role_url = f"{WF_BASE}/role/l/software-engineer/helsinki"
+        detail_url = f"{WF_BASE}/jobs/301-software-engineer"
+        detail_responses = {
+            detail_url: wf_detail_html(
+                title="Senior Software Engineer", company="Acme Oyj",
+                description="<p>Detailed description.</p>",
+                locations=[{"city": "Helsinki", "region": "Uusimaa", "country": "FI"}]),
+            f"{WF_BASE}/jobs/302-platform-engineer": wf_detail_html(
+                title="Platform Engineer", company="Should Not Fetch",
+                description="<p>Unused detail.</p>"),
+        }
+        requested = []
+
+        def fake_get(url):
+            requested.append(url)
+            if url == role_url:
+                return page_html
+            return detail_responses.get(url)
+
+        with mock.patch.object(m, "WELLFOUND_MAX_DETAILS", 1):
+            with mock.patch.object(m, "polite_get", side_effect=fake_get):
+                records = m.connect_wellfound("software engineer", loc, 4)
+                self.assertEqual(len(records), 4)
+                self.assertEqual(requested, [role_url, detail_url])
+                self.assertEqual(records[0]["company"], "Acme Oyj")
+                self.assertIn("Detailed description.", records[0]["description"])
+                self.assertEqual(records[1]["company"], "Beta Labs")
+                self.assertIn("Listing imported from Wellfound", records[1]["description"])
+                self.assertEqual(records[1]["title"], "Platform Engineer")
+                self.assertEqual(records[2]["company"], "Gamma Co")
+                self.assertEqual(records[3]["company"], "")
+                self.assertIn("Data Engineer", records[3]["description"])
+
+                # Cached page/detail responses are reused by a direct connector call.
+                again = m.connect_wellfound("software engineer", loc, 4)
+                self.assertEqual(len(again), 4)
+                self.assertEqual(requested, [role_url, detail_url])
+                self.assertEqual([r["company"] for r in again],
+                                 [r["company"] for r in records])
+                self.assertEqual([r["description"] for r in again],
+                                 [r["description"] for r in records])
+
+                # collect_wellfound clears the per-run caches and isolates errors;
+                # if the detail fetch now fails the listing record is still returned.
+                detail_responses[detail_url] = None
+                collected, stats = [], []
+                m.collect_wellfound(collected, stats, ["software engineer"], loc, 4)
+                self.assertEqual(len(collected), 4)
+                self.assertEqual(len(stats), 1)
+                self.assertEqual(stats[0]["phase"], "wellfound")
+                self.assertEqual(stats[0]["source"], WF_SOURCE)
+                self.assertEqual(stats[0]["count"], 4)
+                self.assertEqual(stats[0]["error"], "")
+                self.assertEqual(requested[:4], [role_url, detail_url, role_url, detail_url])
+                self.assertEqual(collected[0]["company"], "Acme Card")
+                self.assertIn("Listing imported from Wellfound", collected[0]["description"])
+                self.assertEqual(collected[0]["date_posted"],
+                                 records[0]["date_posted"])
+
+    def test_location_fallbacks_title_filter_and_remote_areas(self):
+        # A non-mapped term uses the location page and a local title-token filter.
+        loc = m.parse_location_input("Helsinki")
+        jobs = [
+            {"id": "201", "title": "Registered Nurse", "locations": ["Helsinki"],
+             "role": "Registered Nurse", "ts": wf_epoch(hours_ago=1)},
+            {"id": "202", "title": "Chef de Partie", "locations": ["Helsinki"],
+             "role": "Chef", "ts": wf_epoch(hours_ago=2)},
+            {"id": "203", "title": "Clinical Coordinator", "locations": ["Helsinki"],
+             "role": "Registered Nurse", "ts": wf_epoch(hours_ago=3)},
+        ]
+        location_url = f"{WF_BASE}/location/helsinki"
+        listing = wf_page_html(jobs, location="helsinki",
+                               cards=wf_company_card("Care Oy", jobs))
+        requested = []
+
+        def get_location(url):
+            requested.append(url)
+            return listing if url == location_url else None
+
+        with mock.patch.object(m, "polite_get", side_effect=get_location):
+            recs = m.connect_wellfound("registered nurse", loc, 10)
+        self.assertEqual([r["title"] for r in recs],
+                         ["Registered Nurse", "Clinical Coordinator"])
+        self.assertEqual([r["company"] for r in recs], ["Care Oy", "Care Oy"])
+        self.assertEqual(requested[0], location_url)
+        self.assertFalse(any("/role/" in u for u in requested))
+
+        # A role page that does not confirm the requested location is invalid;
+        # the connector falls back to the validated location page.
+        m.clear_wellfound_cache()
+        bad_role_url = f"{WF_BASE}/role/l/software-engineer/helsinki"
+        role_fallback = wf_page_html(
+            [{"id": "301", "title": "Software Engineer",
+              "locations": ["New York City"], "ts": wf_epoch(hours_ago=1)}],
+            role="software-engineer", location="")
+        city_page = wf_page_html(
+            [{"id": "302", "title": "Software Engineer",
+              "locations": ["Helsinki"], "ts": wf_epoch(hours_ago=1)}],
+            location="helsinki")
+        requested = []
+
+        def get_role_fallback(url):
+            requested.append(url)
+            if url == bad_role_url:
+                return role_fallback
+            if url == location_url:
+                return city_page
+            return None
+
+        with mock.patch.object(m, "polite_get", side_effect=get_role_fallback):
+            recs = m.connect_wellfound("software engineer", loc, 10)
+        self.assertEqual([r["job_url"].rsplit("/", 1)[-1] for r in recs],
+                         ["302-software-engineer"])
+        self.assertEqual(requested[:2], [bad_role_url, location_url])
+        self.assertFalse(any("301-software-engineer" in u for u in requested))
+
+        # Unrecognised city -> invalid country page -> /jobs fallback with strict
+        # local location filtering and remote-scope checks.
+        m.clear_wellfound_cache()
+        small = m.parse_location_input("Small Town, Finland")
+        small_url = f"{WF_BASE}/location/small-town"
+        country_url = f"{WF_BASE}/location/finland"
+        jobs_url = f"{WF_BASE}/jobs"
+        jobs_page = wf_page_html([
+            {"id": "401", "title": "Registered Nurse", "company": "Local Clinic",
+             "locations": ["Small Town"], "ts": wf_epoch(hours_ago=1)},
+            {"id": "402", "title": "Registered Nurse", "company": "Helsinki Clinic",
+             "locations": ["Helsinki"], "ts": wf_epoch(hours_ago=2)},
+            {"id": "403", "title": "Registered Nurse", "company": "Remote Finland Co",
+             "locations": ["Berlin"], "accepted": ["Finland"], "remote": True,
+             "ts": wf_epoch(hours_ago=3)},
+            {"id": "404", "title": "Registered Nurse", "company": "Berlin Clinic",
+             "locations": ["Berlin"], "ts": wf_epoch(hours_ago=4)},
+            {"id": "405", "title": "Registered Nurse", "company": "US Remote",
+             "locations": ["Small Town"], "accepted": ["United States"], "remote": True,
+             "ts": wf_epoch(hours_ago=5)},
+        ], listings_page=True)
+        invalid_small = wf_page_html([], location="")
+        requested = []
+
+        def get_jobs_fallback(url):
+            requested.append(url)
+            if url == small_url:
+                return invalid_small
+            if url == country_url:
+                return invalid_small
+            if url == jobs_url:
+                return jobs_page
+            return None
+
+        with mock.patch.object(m, "polite_get", side_effect=get_jobs_fallback):
+            recs = m.connect_wellfound("registered nurse", small, 10)
+        self.assertEqual([r["company"] for r in recs],
+                         ["Local Clinic", "Remote Finland Co"])
+        self.assertEqual([r["location"] for r in recs],
+                         ["Small Town, Finland", "Finland"])
+        self.assertEqual(requested[:3], [small_url, country_url, jobs_url])
+
+        # If the city page is invalid but the country page is valid, only the
+        # country page is used (no /jobs request) and results are city-filtered.
+        m.clear_wellfound_cache()
+        country_page = wf_page_html([
+            {"id": "501", "title": "Registered Nurse", "company": "Local Clinic",
+             "locations": ["Small Town"], "ts": wf_epoch(hours_ago=1)},
+            {"id": "502", "title": "Registered Nurse", "company": "Helsinki Clinic",
+             "locations": ["Helsinki"], "ts": wf_epoch(hours_ago=2)},
+            {"id": "503", "title": "Registered Nurse", "company": "Remote Finland Co",
+             "locations": ["Berlin"], "accepted": ["Finland"], "remote": True,
+             "ts": wf_epoch(hours_ago=3)},
+        ], location="finland",
+            cards=wf_company_card("Local Clinic", [{"id": "501",
+                                                    "title": "Registered Nurse"}])
+                  + wf_company_card("Remote Finland Co", [{"id": "503",
+                                                           "title": "Registered Nurse"}],
+                                    logo_only=True))
+        requested = []
+
+        def get_country_fallback(url):
+            requested.append(url)
+            if url == small_url:
+                return invalid_small
+            if url == country_url:
+                return country_page
+            return None
+
+        with mock.patch.object(m, "polite_get", side_effect=get_country_fallback):
+            recs = m.connect_wellfound("registered nurse", small, 10)
+        self.assertEqual([r["company"] for r in recs],
+                         ["Local Clinic", "Remote Finland Co"])
+        self.assertEqual(requested[:2], [small_url, country_url])
+        self.assertNotIn(jobs_url, requested)
+
+        # City target with a commute ring: fall back to the country page and
+        # apply local ring filtering; remote jobs accepted in the country stay.
+        m.clear_wellfound_cache()
+        helsinki = m.parse_location_input("Helsinki")
+        helsinki.within_km = 30.0
+        helsinki_url = f"{WF_BASE}/location/helsinki"
+        ring_jobs = [
+            {"id": "601", "title": "Registered Nurse", "locations": ["Helsinki"],
+             "ts": wf_epoch(hours_ago=1)},
+            {"id": "602", "title": "Registered Nurse", "locations": ["Espoo"],
+             "ts": wf_epoch(hours_ago=2)},
+            {"id": "603", "title": "Registered Nurse", "locations": ["Tampere"],
+             "ts": wf_epoch(hours_ago=3)},
+            {"id": "604", "title": "Registered Nurse", "locations": ["Berlin"],
+             "accepted": ["Finland"], "remote": True, "ts": wf_epoch(hours_ago=4)},
+        ]
+        ring_country_page = wf_page_html(
+            ring_jobs, location="finland",
+            cards=wf_company_card("Care One", ring_jobs[:2])
+                  + wf_company_card("Care Remote", ring_jobs[3:], logo_only=True))
+        requested = []
+
+        def get_ring_fallback(url):
+            requested.append(url)
+            if url == helsinki_url:
+                return invalid_small
+            if url == country_url:
+                return ring_country_page
+            return None
+
+        with mock.patch.object(m, "polite_get", side_effect=get_ring_fallback):
+            recs = m.connect_wellfound("registered nurse", helsinki, 10)
+        self.assertEqual([r["job_url"].rsplit("/", 1)[-1] for r in recs],
+                         ["601-registered-nurse", "602-registered-nurse",
+                          "604-registered-nurse"])
+        self.assertEqual([r["location"] for r in recs],
+                         ["Helsinki, Finland", "Espoo, Finland", "Finland"])
+        self.assertEqual(requested[:2], [helsinki_url, country_url])
+        self.assertNotIn(jobs_url, requested)
+
+        # Location display/scope helpers: remote areas and place-component matching.
+        berlin = m.parse_location_input("Berlin")
+        germany = m.parse_location_input("Germany")
+        finland = m.parse_location_input("Finland")
+        uk = m.parse_location_input("United Kingdom")
+        york = m.parse_location_input("York")
+        self.assertFalse(m._wellfound_name_matches_loc(york, "New York City"))
+        self.assertTrue(m._wellfound_name_matches_loc(york, "York"))
+        self.assertFalse(m._wellfound_matches_country_name(uk, "New York City"))
+        self.assertTrue(m._wellfound_matches_country_name(uk, "London"))
+        self.assertFalse(m._wellfound_name_matches_loc(
+            berlin, "Munich", allow_country_for_city=True))
+        self.assertTrue(m._wellfound_name_matches_loc(
+            berlin, "Germany", allow_country_for_city=True))
+        self.assertTrue(m._wellfound_remote_area_matches("Europe"))
+        self.assertTrue(m._wellfound_remote_area_matches("Worldwide"))
+        self.assertFalse(m._wellfound_remote_area_matches("United States"))
+        self.assertEqual(m._wellfound_display_location(berlin, ["Berlin"], []),
+                         "Berlin, Germany")
+        self.assertEqual(m._wellfound_display_location(germany, ["Berlin"], []),
+                         "Berlin, Germany")
+        self.assertEqual(m._wellfound_display_location(
+            berlin, ["New York"], ["Germany"], page_scoped=True),
+            "Berlin, Germany")
+        self.assertEqual(m._wellfound_display_location(
+            berlin, ["New York"], ["Europe"], page_scoped=False), "Germany")
+        self.assertEqual(m._wellfound_display_location(
+            finland, ["Helsinki"], ["Finland"]), "Helsinki, Finland")
+        self.assertEqual(m._wellfound_display_location(finland, ["Finland"], []),
+                         "Finland")
+
+    def test_collect_stats_cache_reset_and_fetch_circuit_breaker(self):
+        loc = m.parse_location_input("Helsinki")
+        sample = [m.make_record(
+            source=WF_SOURCE, title="Software Engineer", company="Acme",
+            location="Helsinki, Finland", job_url="https://wellfound.com/jobs/1-x",
+            description="Sample")]
+        m._WELLFOUND_PAGE_CACHE["stale"] = {"jobs": []}
+        m._WELLFOUND_DETAIL_CACHE["stale"] = {"unused": True}
+        m._WELLFOUND_FETCH_FAILURES = 3
+        seen_cache_states = []
+
+        def fake_connect(term, target, limit):
+            seen_cache_states.append((dict(m._WELLFOUND_PAGE_CACHE),
+                                      dict(m._WELLFOUND_DETAIL_CACHE),
+                                      m._WELLFOUND_FETCH_FAILURES))
+            if term == "boom":
+                raise RuntimeError("boom")
+            return sample
+
+        records, stats = [], []
+        with mock.patch.object(m, "connect_wellfound", side_effect=fake_connect):
+            m.collect_wellfound(records, stats, ["software engineer", "boom"], loc, 5)
+        self.assertEqual(records, sample)
+        self.assertEqual(len(stats), 2)
+        self.assertEqual((stats[0]["phase"], stats[0]["source"], stats[0]["term"],
+                          stats[0]["count"], stats[0]["error"]),
+                         ("wellfound", WF_SOURCE, "software engineer", 1, ""))
+        self.assertEqual((stats[1]["term"], stats[1]["count"]), ("boom", 0))
+        self.assertEqual(stats[1]["error"], "RuntimeError: boom")
+        self.assertEqual(seen_cache_states[0], ({}, {}, 0))
+        self.assertEqual(seen_cache_states[1], ({}, {}, 0))
+
+        # Repeated blocked pages stop after four failures instead of hammering.
+        m.clear_wellfound_cache()
+        with mock.patch.object(m, "polite_get", return_value=None) as pg:
+            self.assertEqual(m.connect_wellfound("software engineer", loc, 5), [])
+            self.assertEqual(pg.call_count, 4)
+            self.assertEqual(m.connect_wellfound("software engineer", loc, 5), [])
+            self.assertEqual(pg.call_count, 4)
+
+    def test_search_info_planning_and_end_to_end_wellfound_run(self):
+        profile = m.analyze_resumes({"Nurse CV": RESUME})
+        now = datetime(2026, 12, 23, 12, 0, 0)
+        df, loc = cleaned_frame(now, profile, ["fi", "sv"])
+        stats = [
+            {"phase": "wellfound", "source": WF_SOURCE, "term": "registered nurse",
+             "count": 2, "seconds": 0.2, "error": "", "warnings": 0},
+            {"phase": "wellfound", "source": WF_SOURCE, "term": "other",
+             "count": 0, "seconds": 0.1, "error": "boom", "warnings": 0},
+        ]
+        info_rows, source_rows = m.build_search_info(
+            profile, ["registered nurse"], loc, ["indeed"], ["Jobly"], stats, 3, df,
+            "2026-12-23 12:00:00", target_languages=["fi", "sv"],
+            query_terms=["registered nurse"], wellfound_enabled=True)
+        rows = dict(info_rows)
+        self.assertEqual(rows["Wellfound planned"], "enabled")
+        self.assertEqual(rows["Local sources planned"], "Jobly")
+        self.assertEqual(rows["JobSpy sites planned"], "indeed")
+        self.assertEqual(source_rows[0][:5], (WF_SOURCE, 2, 1, 1, 0))
+        self.assertEqual(source_rows[0][6], "boom")
+        disabled_rows, _ = m.build_search_info(
+            profile, ["registered nurse"], loc, [], [], [], 0, df,
+            "2026-12-23 12:00:00", wellfound_enabled=False)
+        self.assertEqual(dict(disabled_rows)["Wellfound planned"], "disabled")
+
+        # Full offline CLI run using only the real Wellfound connector with
+        # mocked HTTP responses (--sites none --no-local).
+        saved_globals = {
+            "HOURS_OLD": m.HOURS_OLD, "RESULTS_PER_SEARCH": m.RESULTS_PER_SEARCH,
+            "OUTPUT_DIR": m.OUTPUT_DIR, "ALLOWED_LANGUAGES": m.ALLOWED_LANGUAGES,
+            "LOCAL_DELAY_SECONDS": m.LOCAL_DELAY_SECONDS,
+        }
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                base = Path(td)
+                resume = base / "Jane Doe - Nurse CV.txt"
+                resume.write_text(RESUME, encoding="utf-8")
+                outdir = base / "output"
+                wf_jobs = [{
+                    "id": "7001", "title": "Registered Nurse",
+                    "company": "Wellfound Clinic", "locations": ["Helsinki"],
+                    "role": "Registered Nurse", "ts": wf_epoch(hours_ago=2),
+                }]
+                listing = wf_page_html(
+                    wf_jobs, location="helsinki",
+                    cards=wf_company_card("Wellfound Clinic", wf_jobs))
+                wf_desc = (
+                    "We are looking for a Registered Nurse to join our acute ward "
+                    "team in Helsinki. Responsibilities include patient care, "
+                    "medication administration, clinical documentation, wound care, "
+                    "infection control and patient education. "
+                ) * 4
+                detail = wf_detail_html(
+                    title="Registered Nurse", company="Wellfound Clinic",
+                    description=wf_desc,
+                    locations=[{"city": "Helsinki", "region": "Uusimaa",
+                                "country": "FI"}],
+                    date_posted=datetime.now(timezone.utc).isoformat(),
+                    benefits=["Health insurance", "Continuing education"])
+                urls = {
+                    f"{WF_BASE}/location/helsinki": listing,
+                    f"{WF_BASE}/jobs/7001-registered-nurse": detail,
+                }
+                calls = []
+
+                def fake_get(url, *args, **kwargs):
+                    calls.append(url)
+                    return urls.get(url)
+
+                common = [
+                    "--resume", str(resume), "--location", "Helsinki",
+                    "--terms", "registered nurse", "--sites", "none", "--no-local",
+                    "--no-translate", "--results", "5", "--output-dir", str(outdir),
+                    "--no-tracker",
+                ]
+                with mock.patch.object(m, "polite_get", side_effect=fake_get), \
+                        mock.patch.object(m, "LOCAL_DELAY_SECONDS", 0), \
+                        mock.patch.object(m.random, "uniform", return_value=0.0):
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        rc = m.main(common)
+                self.assertIsNone(rc)
+                self.assertEqual(calls[:2], [f"{WF_BASE}/location/helsinki",
+                                             f"{WF_BASE}/jobs/7001-registered-nurse"])
+
+                xlsx_files = sorted(outdir.glob("jobs_*.xlsx"))
+                dashboards = sorted(outdir.glob("jobs_dashboard_*.html"))
+                full_csvs = sorted(outdir.glob("jobs_full_*.csv"))
+                self.assertEqual((len(xlsx_files), len(dashboards), len(full_csvs)),
+                                 (1, 1, 1))
+
+                import openpyxl
+                wb = openpyxl.load_workbook(xlsx_files[0], read_only=True)
+                try:
+                    ws = wb["jobs"]
+                    headers = [c.value for c in next(ws.iter_rows(min_row=1, max_row=1))]
+                    row = [c.value for c in next(ws.iter_rows(min_row=2, max_row=2))]
+                    by_header = dict(zip(headers, row))
+                    self.assertEqual(by_header["source"], WF_SOURCE)
+                    self.assertEqual(by_header["title"], "Registered Nurse")
+                    self.assertEqual(by_header["company"], "Wellfound Clinic")
+                    self.assertEqual(by_header["location"], "Helsinki, Finland")
+                    self.assertEqual(by_header["job_url"],
+                                     f"{WF_BASE}/jobs/7001-registered-nurse")
+                    info_text = " ".join(
+                        str(c.value) for r in wb["search_info"].iter_rows()
+                        for c in r if c.value is not None)
+                    self.assertIn("SEARCH RUN SUMMARY", info_text)
+                    self.assertIn("SOURCE DIAGNOSTICS", info_text)
+                    self.assertIn("Wellfound planned", info_text)
+                    self.assertIn("enabled", info_text)
+                    self.assertIn(WF_SOURCE, info_text)
+                finally:
+                    wb.close()
+
+                with full_csvs[0].open(encoding="utf-8-sig", newline="") as fh:
+                    rows = list(csv.DictReader(fh))
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]["source"], WF_SOURCE)
+                self.assertIn("Registered Nurse", rows[0]["description"])
+
+                html = dashboards[0].read_text(encoding="utf-8")
+                jobs_line = next(line for line in html.splitlines()
+                                 if line.startswith("const JOBS = "))
+                payload = json.loads(jobs_line[len("const JOBS = "):-1])
+                self.assertEqual(len(payload), 1)
+                self.assertEqual(payload[0]["source"], WF_SOURCE)
+                self.assertEqual(payload[0]["company"], "Wellfound Clinic")
+
+                # Disabling Wellfound with no other sources exits cleanly and
+                # never touches the network.
+                blocked_calls = []
+
+                def blocked_get(url, *args, **kwargs):
+                    blocked_calls.append(url)
+                    return None
+
+                with mock.patch.object(m, "polite_get", side_effect=blocked_get):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        rc_none = m.main(common + ["--no-wellfound"])
+                self.assertEqual(rc_none, 1)
+                self.assertEqual(blocked_calls, [])
+        finally:
             for name, value in saved_globals.items():
                 setattr(m, name, value)
 

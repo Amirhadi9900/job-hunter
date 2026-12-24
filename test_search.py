@@ -12,11 +12,12 @@ Pipeline:
                 everything). City -> that city only. Country -> nationwide.
   5. Search   : multi-source collection - Indeed, LinkedIn, Google Jobs and
                 Glassdoor via JobSpy (where available for the country) plus
-                pluggable local job boards:
+                pluggable local job boards and Wellfound's startup job pages:
                   Finland      : Jobly
                   Sweden       : Arbetsformedlingen (JobTech public API)
                   Norway       : NAV Arbeidsplassen (public API)
                   Switzerland  : jobs.ch
+                  Global       : Wellfound (wellfound.com role/location pages)
   6. Clean    : normalise, de-duplicate, language + relevance filters, scam
                 detector, Finnish requirement, seniority level.
   7. Match    : score every job against the resume(s): TF-IDF wording
@@ -43,7 +44,7 @@ import unicodedata
 import zlib
 from collections import Counter, defaultdict
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from html import unescape as html_unescape
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse
@@ -85,6 +86,7 @@ ENABLED_JOBSPY_SITES = ["indeed", "linkedin", "google", "glassdoor"]
 LINKEDIN_FETCH_DESCRIPTION = True   # needed for good matching; may hit 429s
 SITE_DISABLE_AFTER = 2              # disable a site after N consecutive failed queries
 JOBSCH_MAX_DETAILS = 15             # max jobs.ch detail pages fetched per term
+WELLFOUND_MAX_DETAILS = 10          # max Wellfound detail pages fetched per term
 
 # --- filters ---
 # None = automatically allow the resume language(s) plus English.
@@ -4202,6 +4204,824 @@ def connect_jobsch(term: str, loc: LocationTarget, limit: int) -> list[dict]:
     return out
 
 
+# --- Global: Wellfound (robots-allowed SEO role/location pages + schema.org details)
+
+WELLFOUND_BASE_URL = "https://wellfound.com"
+WELLFOUND_SOURCE = "wellfound"
+
+# Role slugs verified on wellfound.com. A term is only mapped to a role page if
+# its direct slug or an alias resolves to one of these; other terms use the
+# location-wide page with a local title-token filter instead of probing 404s.
+WELLFOUND_ROLE_SLUGS = frozenset({
+    "software-engineer", "software-developer", "developer",
+    "full-stack-engineer", "full-stack-developer",
+    "frontend-engineer", "front-end-engineer", "backend-engineer",
+    "mobile-engineer", "ios-engineer", "devops-engineer",
+    "site-reliability-engineer", "security-engineer", "qa-engineer",
+    "data-analyst", "data-scientist", "data-engineer",
+    "machine-learning-engineer", "artificial-intelligence-engineer",
+    "computer-vision", "product-manager", "product-owner", "product-designer",
+    "product-marketing-manager", "technical-program-manager", "scrum-master",
+    "solutions-engineer", "sales-engineer", "ui-ux-designer",
+    "graphic-designer", "designer", "web-designer", "ux-researcher",
+    "creative-director", "art-director", "marketing", "growth-marketer",
+    "marketing-manager", "copywriter", "sales", "sales-manager",
+    "account-manager", "business-development-manager", "finance",
+    "financial-analyst", "finance-manager", "hr-manager", "recruiter",
+    "people-operations", "office-manager", "admin", "executive-assistant",
+    "operations-manager", "chief-of-staff", "business-intelligence",
+    "blockchain", "hardware-engineer", "game-developer",
+})
+
+# Normalised term -> verified role slug (synonyms and common variants).
+WELLFOUND_ROLE_ALIASES = {
+    "programmer": "software-engineer", "coder": "software-engineer",
+    "software development engineer": "software-engineer",
+    "web developer": "software-developer", "web programmer": "software-developer",
+    "fullstack engineer": "full-stack-engineer",
+    "fullstack developer": "full-stack-engineer",
+    "full stack web developer": "full-stack-developer",
+    "frontend developer": "frontend-engineer",
+    "front end engineer": "frontend-engineer",
+    "front end developer": "frontend-engineer",
+    "react developer": "frontend-engineer", "react engineer": "frontend-engineer",
+    "backend developer": "backend-engineer",
+    "back end engineer": "backend-engineer",
+    "back end developer": "backend-engineer",
+    "server engineer": "backend-engineer", "api engineer": "backend-engineer",
+    "mobile developer": "mobile-engineer", "android developer": "mobile-engineer",
+    "android engineer": "mobile-engineer", "ios developer": "ios-engineer",
+    "ios engineer": "ios-engineer", "react native developer": "mobile-engineer",
+    "devops": "devops-engineer", "dev ops": "devops-engineer",
+    "devops developer": "devops-engineer", "sre": "site-reliability-engineer",
+    "site reliability engineer": "site-reliability-engineer",
+    "platform engineer": "devops-engineer",
+    "infrastructure engineer": "devops-engineer",
+    "cloud engineer": "devops-engineer",
+    "cyber security engineer": "security-engineer",
+    "cybersecurity engineer": "security-engineer",
+    "application security engineer": "security-engineer",
+    "information security engineer": "security-engineer",
+    "security analyst": "security-engineer",
+    "penetration tester": "security-engineer",
+    "qa": "qa-engineer", "quality assurance": "qa-engineer",
+    "quality assurance engineer": "qa-engineer",
+    "test engineer": "qa-engineer", "software tester": "qa-engineer",
+    "automation tester": "qa-engineer", "sdet": "qa-engineer",
+    "bi analyst": "business-intelligence",
+    "business intelligence analyst": "business-intelligence",
+    "machine learning": "machine-learning-engineer",
+    "ml engineer": "machine-learning-engineer", "mlops engineer": "machine-learning-engineer",
+    "ai engineer": "artificial-intelligence-engineer",
+    "ai developer": "artificial-intelligence-engineer",
+    "artificial intelligence": "artificial-intelligence-engineer",
+    "ai": "artificial-intelligence-engineer",
+    "computer vision engineer": "computer-vision",
+    "program manager": "technical-program-manager",
+    "technical program manager": "technical-program-manager",
+    "delivery manager": "technical-program-manager",
+    "product owner": "product-owner", "scrum master": "scrum-master",
+    "solution architect": "solutions-engineer",
+    "solutions architect": "solutions-engineer",
+    "software architect": "solutions-engineer",
+    "pre sales engineer": "sales-engineer", "presales engineer": "sales-engineer",
+    "ui designer": "ui-ux-designer", "ux designer": "ui-ux-designer",
+    "ui ux designer": "ui-ux-designer", "user experience designer": "ui-ux-designer",
+    "user interface designer": "ui-ux-designer",
+    "user researcher": "ux-researcher", "ux research": "ux-researcher",
+    "growth marketing": "growth-marketer",
+    "growth marketing manager": "growth-marketer",
+    "growth manager": "growth-marketer",
+    "product marketing": "product-marketing-manager",
+    "content writer": "copywriter", "content marketer": "copywriter",
+    "content marketing": "copywriter", "copy writer": "copywriter",
+    "marketer": "marketing", "marketing specialist": "marketing",
+    "account executive": "sales", "sales development representative": "sales",
+    "sales representative": "sales", "sdr": "sales",
+    "business development representative": "sales",
+    "business development": "business-development-manager",
+    "partnerships manager": "business-development-manager",
+    "accountant": "finance", "accounting": "finance",
+    "financial controller": "finance-manager", "controller": "finance-manager",
+    "human resources": "hr-manager", "human resources manager": "hr-manager",
+    "hr": "hr-manager", "talent acquisition": "recruiter",
+    "talent acquisition specialist": "recruiter", "recruiting": "recruiter",
+    "people ops": "people-operations",
+    "administrative assistant": "admin", "receptionist": "admin",
+    "operations": "operations-manager",
+    "embedded engineer": "hardware-engineer",
+    "game programmer": "game-developer", "unity developer": "game-developer",
+    "web3 developer": "blockchain", "web3": "blockchain",
+    "blockchain developer": "blockchain",
+}
+
+_WELLFOUND_ROLE_MODIFIERS = {
+    "senior", "junior", "lead", "staff", "principal", "mid", "entry",
+    "intern", "internship", "graduate", "trainee", "remote", "hybrid",
+    "full", "part", "time", "fulltime", "parttime",
+}
+_WELLFOUND_PLURAL_TOKENS = {
+    "engineers": "engineer", "developers": "developer", "designers": "designer",
+    "managers": "manager", "analysts": "analyst", "scientists": "scientist",
+    "architects": "architect", "recruiters": "recruiter", "writers": "writer",
+    "researchers": "researcher", "testers": "tester", "consultants": "consultant",
+    "specialists": "specialist", "coordinators": "coordinator",
+    "assistants": "assistant", "directors": "director", "owners": "owner",
+    "masters": "master", "programmers": "programmer", "technicians": "technician",
+    "administrators": "administrator", "marketers": "marketer",
+}
+_WELLFOUND_FALLBACK_STOPWORDS = {
+    "and", "or", "the", "for", "with", "of", "in", "at", "to", "a", "an",
+    "de", "la", "el", "y", "en", "et", "und", "och", "og", "ja",
+}
+_WELLFOUND_FALLBACK_GENERIC_TOKENS = {
+    "senior", "junior", "lead", "staff", "principal", "mid", "entry", "intern",
+    "internship", "graduate", "trainee", "remote", "hybrid", "full", "part",
+    "time", "level", "manager", "specialist", "coordinator", "assistant",
+    "consultant", "engineer", "developer", "designer", "analyst", "scientist",
+    "director", "representative", "officer", "associate", "i", "ii", "iii", "iv",
+}
+
+_WELLFOUND_PAGE_CACHE: dict[str, dict | None] = {}
+_WELLFOUND_DETAIL_CACHE: dict[str, dict | None] = {}
+_WELLFOUND_FETCH_FAILURES = 0
+_WELLFOUND_FETCH_FAILURE_LIMIT = 4
+_WELLFOUND_DETAIL_FAILURE_STOP = 2
+
+
+def clear_wellfound_cache() -> None:
+    """Reset Wellfound page caches and the per-run error circuit breaker."""
+    global _WELLFOUND_FETCH_FAILURES
+    _WELLFOUND_PAGE_CACHE.clear()
+    _WELLFOUND_DETAIL_CACHE.clear()
+    _WELLFOUND_FETCH_FAILURES = 0
+
+
+def _wellfound_role_variants(term: str) -> list[str]:
+    norm = normalize_key(term)
+    tokens = norm.split()
+    out: list[str] = []
+
+    def add(parts) -> None:
+        cand = " ".join(parts).strip()
+        if cand and cand not in out:
+            out.append(cand)
+
+    add(tokens)
+    # Strip surrounding seniority/remote/work-time qualifiers, but keep the
+    # "full stack" and "part time" phrases intact while stripping the latter.
+    cleaned = [t for t in tokens if t not in {"remote", "hybrid"}]
+    edge_mods = _WELLFOUND_ROLE_MODIFIERS - {"full", "part", "time"}
+    time_phrases = {("full", "time"), ("part", "time")}
+    while cleaned:
+        if len(cleaned) >= 2 and (cleaned[0], cleaned[1]) in time_phrases:
+            cleaned = cleaned[2:]
+        elif len(cleaned) >= 2 and (cleaned[-2], cleaned[-1]) in time_phrases:
+            cleaned = cleaned[:-2]
+        elif cleaned[0] in edge_mods:
+            cleaned = cleaned[1:]
+        elif cleaned[-1] in edge_mods:
+            cleaned = cleaned[:-1]
+        else:
+            break
+    add(cleaned)
+    for base in list(out):
+        add(_WELLFOUND_PLURAL_TOKENS.get(t, t) for t in base.split())
+    return out
+
+
+def wellfound_role_for_term(term: str) -> str | None:
+    for cand in _wellfound_role_variants(term):
+        if cand in WELLFOUND_ROLE_ALIASES:
+            return WELLFOUND_ROLE_ALIASES[cand]
+        slug = cand.replace(" ", "-")
+        if slug in WELLFOUND_ROLE_SLUGS:
+            return slug
+    return None
+
+
+def wellfound_country_slug(loc: LocationTarget) -> str:
+    if loc.country_key == "uk":
+        return "united-kingdom"
+    return normalize_key(loc.country_name).replace(" ", "-")
+
+
+def wellfound_location_slug(loc: LocationTarget) -> str:
+    if loc.kind == "city" and loc.city:
+        return normalize_key(loc.city).replace(" ", "-")
+    return wellfound_country_slug(loc)
+
+
+def _wellfound_get_html(url: str) -> str | None:
+    global _WELLFOUND_FETCH_FAILURES
+    if _WELLFOUND_FETCH_FAILURES >= _WELLFOUND_FETCH_FAILURE_LIMIT:
+        return None
+    html = polite_get(url)
+    if not html:
+        _WELLFOUND_FETCH_FAILURES += 1
+        return None
+    _WELLFOUND_FETCH_FAILURES = 0
+    return html
+
+
+def _wellfound_as_bool(v) -> bool:
+    if isinstance(v, bool):
+        return v
+    return str(v or "").strip().lower() in {"true", "1", "yes", "y"}
+
+
+def _wellfound_text_list(v) -> list[str]:
+    if isinstance(v, str):
+        vals = [v]
+    elif isinstance(v, (list, tuple, set)):
+        vals = list(v)
+    else:
+        vals = []
+    out = []
+    for item in vals:
+        if isinstance(item, dict):
+            item = (item.get("name") or item.get("displayName")
+                    or item.get("title") or "")
+        s = re.sub(r"\s+", " ", text(item)).strip()
+        if s and s not in out:
+            out.append(s)
+    return out
+
+
+def _wellfound_timestamp(raw: dict) -> float:
+    for key in ("liveStartAt", "liveStartDate", "publishedAt", "createdAt"):
+        if key not in raw:
+            continue
+        v = raw.get(key)
+        if isinstance(v, bool) or v is None:
+            continue
+        if isinstance(v, (int, float)):
+            ts = float(v)
+            return ts / 1000.0 if ts > 1e11 else ts
+        s = str(v).strip()
+        if re.fullmatch(r"\d+(?:\.\d+)?", s):
+            ts = float(s)
+            return ts / 1000.0 if ts > 1e11 else ts
+        try:
+            dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp()
+        except ValueError:
+            continue
+    return 0.0
+
+
+def _wellfound_date_from_ts(ts: float) -> str:
+    if not ts or ts <= 0:
+        return ""
+    try:
+        return datetime.fromtimestamp(ts, timezone.utc).date().isoformat()
+    except (OverflowError, OSError, ValueError):
+        return ""
+
+
+def _wellfound_company_from_ref(v, cache: dict) -> str:
+    if isinstance(v, dict):
+        if "__ref" in v:
+            target = cache.get(v.get("__ref"))
+            if isinstance(target, dict):
+                return text(target.get("name")) or text(target.get("title"))
+            return ""
+        return text(v.get("name")) or text(v.get("companyName")) or text(v.get("title"))
+    return text(v)
+
+
+def _wellfound_job_url(raw: dict, jid: str, slug: str) -> str:
+    for key in ("jobUrl", "url"):
+        val = text(raw.get(key))
+        if val.startswith(("http://", "https://")):
+            return val
+    if slug:
+        slug = slug.strip("/")
+        tail = slug if slug.startswith(f"{jid}-") else f"{jid}-{slug}"
+        return f"{WELLFOUND_BASE_URL}/jobs/{tail}"
+    return f"{WELLFOUND_BASE_URL}/jobs/{jid}"
+
+
+def _wellfound_company_name_from_links(links) -> str:
+    """Company label from a card's /company/ anchors (text, h2, or logo alt)."""
+    for a in links:
+        h2 = a.find("h2")
+        if h2:
+            cand = re.sub(r"\s+", " ", h2.get_text(" ", strip=True)).strip()
+            if cand:
+                return cand
+    for a in links:
+        cand = re.sub(r"\s+", " ", a.get_text(" ", strip=True)).strip()
+        if cand:
+            return cand
+    for a in links:
+        for img in a.find_all("img", alt=True):
+            alt = re.sub(r"\s+", " ", str(img.get("alt") or "")).strip()
+            alt = re.sub(r"\s+company\s+logo$", "", alt, flags=re.I).strip()
+            if alt:
+                return alt
+    return ""
+
+
+def _wellfound_cards_by_job_id(soup) -> dict[str, dict]:
+    """Title and company from the server-rendered listing cards.
+
+    Wellfound groups several roles from one employer on role/location pages
+    (all company links in that card share a single /company/ slug), while
+    /jobs rows show only a company logo whose alt text ends in \"company logo\".
+    """
+    cards: dict[str, dict] = {}
+    for a in soup.find_all("a", href=True):
+        href = str(a.get("href") or "")
+        if not re.match(r"^/jobs/\d+(?:-[^/?#]+)?(?:[?#].*)?$", href):
+            continue
+        jid = re.match(r"^/jobs/(\d+)", href).group(1)
+        title = re.sub(r"\s+", " ", a.get_text(" ", strip=True)).strip()
+        company = ""
+        node = a.parent
+        for _ in range(8):
+            if node is None:
+                break
+            company_links = node.select('a[href^="/company/"]')
+            if company_links:
+                slugs = {str(x.get("href") or "").split("?")[0].rstrip("/")
+                         for x in company_links}
+                slugs.discard("")
+                if len(slugs) == 1:
+                    company = _wellfound_company_name_from_links(company_links)
+                break
+            node = node.parent
+        entry = cards.setdefault(jid, {"company": "", "title": ""})
+        if company and not entry["company"]:
+            entry["company"] = company
+        if title and len(title) <= 250 and not entry["title"]:
+            entry["title"] = title
+    return cards
+
+
+def _parse_wellfound_page(html: str) -> dict | None:
+    soup = BeautifulSoup(html, "html.parser")
+    tag = soup.find("script", id="__NEXT_DATA__")
+    if not tag:
+        return None
+    raw_json = tag.string or tag.get_text()
+    if not raw_json:
+        return None
+    try:
+        data = json.loads(raw_json)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    props = data.get("props") if isinstance(data, dict) else None
+    pp = props.get("pageProps") if isinstance(props, dict) else None
+    if not isinstance(pp, dict):
+        return None
+    apollo = pp.get("apolloState")
+    cache = apollo.get("data") if isinstance(apollo, dict) else None
+    if not isinstance(cache, dict):
+        cache = {}
+    cards = _wellfound_cards_by_job_id(soup)
+    jobs: list[dict] = []
+    seen_ids: set[str] = set()
+    for key, val in cache.items():
+        if not isinstance(key, str) or not isinstance(val, dict):
+            continue
+        if not (key.startswith("JobListingSearchResult:") or key.startswith("JobListing:")):
+            continue
+        jid = text(val.get("id"))
+        title = re.sub(r"\s+", " ", text(val.get("title"))).strip()
+        if not jid or not title or jid in seen_ids:
+            continue
+        slug = text(val.get("slug"))
+        card = cards.get(jid, {})
+        company = (_wellfound_company_from_ref(val.get("startup"), cache)
+                   or _wellfound_company_from_ref(val.get("company"), cache)
+                   or card.get("company", ""))
+        ts = _wellfound_timestamp(val)
+        jobs.append({
+            "id": jid,
+            "title": title,
+            "company": company,
+            "primary_role": text(val.get("primaryRoleTitle")),
+            "locations": _wellfound_text_list(val.get("locationNames")
+                                               or val.get("locations")),
+            "accepted": _wellfound_text_list(val.get("acceptedRemoteLocationNames")),
+            "remote": _wellfound_as_bool(val.get("remote")),
+            "ts": ts,
+            "date_posted": _wellfound_date_from_ts(ts),
+            "url": _wellfound_job_url(val, jid, slug),
+        })
+        seen_ids.add(jid)
+    return {
+        "role": text(pp.get("role")).strip().lower(),
+        "location": text(pp.get("location")).strip().lower(),
+        "jobs": jobs,
+    }
+
+
+def _wellfound_listing_page(url: str) -> dict | None:
+    if url in _WELLFOUND_PAGE_CACHE:
+        return _WELLFOUND_PAGE_CACHE[url]
+    html = _wellfound_get_html(url)
+    page = _parse_wellfound_page(html) if html else None
+    _WELLFOUND_PAGE_CACHE[url] = page
+    return page
+
+
+def _wellfound_detail_posting(url: str) -> dict | None:
+    if url in _WELLFOUND_DETAIL_CACHE:
+        return _WELLFOUND_DETAIL_CACHE[url]
+    html = _wellfound_get_html(url)
+    posting = None
+    if html:
+        soup = BeautifulSoup(html, "html.parser")
+        for candidate in iter_jobpostings(soup):
+            if isinstance(candidate, dict) and (text(candidate.get("title"))
+                                                or text(candidate.get("description"))):
+                posting = candidate
+                break
+    _WELLFOUND_DETAIL_CACHE[url] = posting
+    return posting
+
+
+_WELLFOUND_COUNTRY_CITY_TOKENS: dict[str, set[str]] = {}
+
+
+def _wellfound_country_city_tokens(loc: LocationTarget) -> set[str]:
+    info = LOCATION_CATALOGUE[loc.country_key]
+    tokens = _WELLFOUND_COUNTRY_CITY_TOKENS.get(loc.country_key)
+    if tokens is None:
+        tokens = set()
+        for city in info.get("cities", []):
+            for nm in (city, *CITY_LOCAL_ALIASES.get(city, [])):
+                nk = normalize_key(nm)
+                if nk:
+                    tokens.add(nk)
+        _WELLFOUND_COUNTRY_CITY_TOKENS[loc.country_key] = tokens
+    return tokens
+
+
+def _wellfound_country_tokens(loc: LocationTarget) -> set[str]:
+    info = LOCATION_CATALOGUE[loc.country_key]
+    return {normalize_key(x) for x in
+            [loc.country_key, info["name"], *info.get("aliases", [])] if normalize_key(x)}
+
+
+def _wellfound_place_parts(name: str) -> set[str]:
+    """Normalised whole text plus comma/slash-separated place components.
+
+    Component matching keeps \"New York City\" from matching York in the UK.
+    """
+    raw = str(name or "")
+    parts: set[str] = set()
+    for piece in re.split(r"[,/|()]", raw):
+        nk = normalize_key(piece)
+        if nk:
+            parts.add(nk)
+    whole = normalize_key(raw)
+    if whole:
+        parts.add(whole)
+    return parts
+
+
+def _wellfound_mentions_country(loc: LocationTarget, name: str) -> bool:
+    """True only when the text explicitly names the target country."""
+    hay = f" {normalize_key(name)} "
+    if not hay.strip():
+        return False
+    return any(f" {t} " in hay for t in _wellfound_country_tokens(loc))
+
+
+def _wellfound_matches_country_name(loc: LocationTarget, name: str) -> bool:
+    """True when the text names the target country or one of its cities."""
+    if _wellfound_mentions_country(loc, name):
+        return True
+    # Wellfound often lists only a city without a country (e.g. ["Berlin"]).
+    return bool(_wellfound_place_parts(name) & _wellfound_country_city_tokens(loc))
+
+
+# Remote scopes that cover every supported target country (all are European).
+_WELLFOUND_REMOTE_AREA_NAMES = {
+    "worldwide", "anywhere", "global", "everywhere", "remote",
+    "europe", "european union", "eu", "eea", "european economic area",
+}
+
+
+def _wellfound_remote_area_matches(name: str) -> bool:
+    return normalize_key(name) in _WELLFOUND_REMOTE_AREA_NAMES
+
+
+def _wellfound_name_matches_loc(loc: LocationTarget, name: str,
+                                allow_country_for_city: bool = False) -> bool:
+    if loc.kind == "city" and loc.city:
+        if not normalize_key(name):
+            return False
+        parts = _wellfound_place_parts(name)
+        direct = set(_norm_names(loc.city, *CITY_LOCAL_ALIASES.get(loc.city, [])))
+        if parts & direct:
+            return True
+        ring = ring_place_names(loc)
+        hay = f" {normalize_key(name)} "
+        if ring and (parts & ring) and not _mentions_other_country(loc, hay):
+            return True
+        if allow_country_for_city:
+            # For a city target, a remote scope of "Germany" covers Berlin,
+            # but a scope of "Munich" does not.
+            return _wellfound_mentions_country(loc, name)
+        return False
+    return _wellfound_matches_country_name(loc, name)
+
+
+def _wellfound_job_matches_location(loc: LocationTarget, job: dict,
+                                    page_scoped: bool) -> bool:
+    accepted = job.get("accepted") or []
+    locations = job.get("locations") or []
+    if job.get("remote"):
+        if accepted:
+            # A remote posting restricted to other countries is not relevant
+            # to this target, even if it appears on a location page.
+            return any(_wellfound_name_matches_loc(loc, nm, allow_country_for_city=True)
+                       or _wellfound_remote_area_matches(nm)
+                       for nm in accepted)
+        if page_scoped:
+            return True
+        return any(_wellfound_name_matches_loc(loc, nm) for nm in locations)
+    if page_scoped:
+        return True
+    return any(_wellfound_name_matches_loc(loc, nm) for nm in locations)
+
+
+def _wellfound_display_location(loc: LocationTarget, location_names,
+                                accepted_names=(), page_scoped: bool = False) -> str:
+    names = _wellfound_text_list(location_names)
+    accepted = _wellfound_text_list(accepted_names)
+    all_names = [*names, *accepted]
+    chosen = ""
+    direct = set(_norm_names(loc.city, *CITY_LOCAL_ALIASES.get(loc.city, []))) if loc.city else set()
+    if loc.kind == "city" and loc.city:
+        for nm in all_names:
+            if _wellfound_place_parts(nm) & direct:
+                chosen = nm
+                break
+        if not chosen:
+            ring = ring_place_names(loc)
+            for nm in all_names:
+                hay = f" {normalize_key(nm)} "
+                if (ring and (_wellfound_place_parts(nm) & ring)
+                        and not _mentions_other_country(loc, hay)):
+                    chosen = nm
+                    break
+    else:
+        city_tokens = _wellfound_country_city_tokens(loc)
+        for nm in names:
+            if _wellfound_place_parts(nm) & city_tokens:
+                chosen = nm
+                break
+        if not chosen:
+            for nm in names:
+                if _wellfound_matches_country_name(loc, nm):
+                    chosen = nm
+                    break
+    if not chosen and not page_scoped:
+        # A remote posting accepted at country level may be headquartered in a
+        # foreign city; label it by the target country instead of the HQ city.
+        for nm in accepted:
+            if _wellfound_mentions_country(loc, nm):
+                chosen = nm
+                break
+    if not chosen and not page_scoped and accepted:
+        # Remote scope is a broader region (e.g. Europe/Worldwide) or no
+        # location matched; do not label it with a foreign HQ city.
+        return loc.country_name
+    if not chosen and not page_scoped and names:
+        chosen = names[0]
+    country_tokens = _wellfound_country_tokens(loc)
+    if chosen:
+        chosen = chosen.split(",")[0].strip()
+    if not chosen or normalize_key(chosen) in country_tokens:
+        if page_scoped and loc.kind == "city" and loc.city:
+            return loc.display
+        return loc.country_name
+    return f"{chosen}, {loc.country_name}"
+
+
+def _wellfound_fallback_title_matches(term: str, job: dict) -> bool:
+    tokens = [t for t in normalize_key(term).split()
+              if len(t) >= 2 and t not in _WELLFOUND_FALLBACK_STOPWORDS]
+    if not tokens:
+        return False
+    specific = [t for t in tokens if t not in _WELLFOUND_FALLBACK_GENERIC_TOKENS]
+    use = specific or tokens
+    hay = f" {normalize_key(job.get('title', ''))} {normalize_key(job.get('primary_role', ''))} "
+    return any(f" {t} " in hay for t in use)
+
+
+def _wellfound_listing_summary(title: str, company: str, location: str) -> str:
+    return (f"{title} at {company or 'a company'} in {location or 'the target location'}. "
+            "Listing imported from Wellfound (wellfound.com); open the job URL for the "
+            "full description.")
+
+
+def _wellfound_posting_places(posting: dict) -> list[dict]:
+    raw = posting.get("jobLocation")
+    if isinstance(raw, dict):
+        raw = [raw]
+    places: list[dict] = []
+    for loc_obj in raw if isinstance(raw, list) else []:
+        if not isinstance(loc_obj, dict):
+            continue
+        addr = loc_obj.get("address") if isinstance(loc_obj.get("address"), dict) else loc_obj
+        city = text(addr.get("addressLocality"))
+        region = text(addr.get("addressRegion"))
+        country = addr.get("addressCountry")
+        if isinstance(country, dict):
+            country = text(country.get("name"))
+        else:
+            country = text(country)
+        if country:
+            country = COUNTRY_CODE_TO_NAME.get(country.upper(), country)
+        parts = [x for x in (city, region, country) if x]
+        if not parts:
+            nm = text(loc_obj.get("name"))
+            if nm:
+                parts = [nm]
+        if parts:
+            places.append({"city": city, "region": region, "country": country,
+                           "text": ", ".join(parts)})
+    return places
+
+
+def _wellfound_place_display(place: dict, loc: LocationTarget) -> str:
+    city, region, country = place["city"], place["region"], place["country"]
+    if city and country:
+        return f"{city}, {country}"
+    if city:
+        return f"{city}, {loc.country_name}" if _wellfound_name_matches_loc(loc, city) else city
+    if country:
+        return country
+    if region:
+        return region
+    return loc.display
+
+
+def _wellfound_detail_location(loc: LocationTarget, posting: dict, job: dict,
+                               fallback_location: str) -> str:
+    places = _wellfound_posting_places(posting)
+    allow_country = bool(job.get("remote") and job.get("accepted"))
+    for place in places:
+        if _wellfound_name_matches_loc(loc, place["text"],
+                                       allow_country_for_city=allow_country):
+            return _wellfound_place_display(place, loc)
+    return fallback_location
+
+
+def _wellfound_record_from_detail(posting: dict, cand: dict, loc: LocationTarget,
+                                  term: str) -> dict:
+    title = text(posting.get("title")) or cand.get("title", "")
+    org = posting.get("hiringOrganization")
+    if isinstance(org, dict):
+        company = text(org.get("name")) or cand.get("company", "")
+    else:
+        company = text(org) or cand.get("company", "")
+    desc = html_to_text(text(posting.get("description")))
+    benefits_raw = posting.get("jobBenefits")
+    if isinstance(benefits_raw, (list, tuple)):
+        benefits = "; ".join(text(x) for x in benefits_raw if text(x))
+    else:
+        benefits = html_to_text(text(benefits_raw))
+    if benefits and benefits.lower() not in desc.lower():
+        desc = (desc + "\n\nBenefits: " + benefits).strip()
+    if not desc:
+        desc = cand.get("fallback_description", "")
+    location = _wellfound_detail_location(loc, posting, cand, cand["display_location"])
+    date_posted = text(posting.get("datePosted"))[:10] or cand.get("date_posted", "")
+    remote = bool(cand.get("remote")) or text(posting.get("jobLocationType")).upper() == "TELECOMMUTE"
+    return make_record(
+        source=WELLFOUND_SOURCE, title=title, company=company, location=location,
+        date_posted=date_posted, job_url=cand["url"],
+        is_remote="True" if remote else "", description=desc,
+        search_term=term, search_location=loc.display,
+    )
+
+
+def _wellfound_record_from_listing(cand: dict, loc: LocationTarget, term: str) -> dict:
+    return make_record(
+        source=WELLFOUND_SOURCE, title=cand.get("title", ""),
+        company=cand.get("company", ""), location=cand["display_location"],
+        date_posted=cand.get("date_posted", ""), job_url=cand["url"],
+        is_remote="True" if cand.get("remote") else "",
+        description=cand.get("fallback_description", ""),
+        search_term=term, search_location=loc.display,
+    )
+
+
+def _wellfound_resolve_page(loc: LocationTarget, role_slug: str | None):
+    """Return (page, page_scoped_to_location, used_role_page)."""
+    loc_slug = wellfound_location_slug(loc)
+    country_slug = wellfound_country_slug(loc)
+    if role_slug:
+        url = f"{WELLFOUND_BASE_URL}/role/l/{role_slug}/{loc_slug}"
+        page = _wellfound_listing_page(url)
+        if page is not None and page.get("location", "") == loc_slug:
+            return page, True, True
+    url = f"{WELLFOUND_BASE_URL}/location/{loc_slug}"
+    page = _wellfound_listing_page(url)
+    if page is not None and page.get("location", "") == loc_slug:
+        return page, True, False
+    if loc.kind == "city" and country_slug and country_slug != loc_slug:
+        url = f"{WELLFOUND_BASE_URL}/location/{country_slug}"
+        page = _wellfound_listing_page(url)
+        if page is not None and page.get("location", "") == country_slug:
+            # Country page needs local city/ring filtering for this city target.
+            return page, False, False
+    page = _wellfound_listing_page(f"{WELLFOUND_BASE_URL}/jobs")
+    if page is not None and page.get("jobs"):
+        return page, False, False
+    return None, False, False
+
+
+def connect_wellfound(term: str, loc: LocationTarget, limit: int) -> list[dict]:
+    try:
+        max_results = int(limit)
+    except (TypeError, ValueError):
+        max_results = 0
+    if max_results <= 0:
+        return []
+    role_slug = wellfound_role_for_term(term)
+    page, page_scoped, used_role_page = _wellfound_resolve_page(loc, role_slug)
+    if page is None or not page.get("jobs"):
+        return []
+    try:
+        cutoff_ts = time.time() - max(float(HOURS_OLD), 0.0) * 3600.0
+    except (TypeError, ValueError):
+        cutoff_ts = time.time() - 720 * 3600.0
+    candidates: list[dict] = []
+    seen_urls: set[str] = set()
+    for raw_job in page["jobs"]:
+        ts = raw_job.get("ts") or 0.0
+        if ts and ts < cutoff_ts:
+            continue
+        if not _wellfound_job_matches_location(loc, raw_job, page_scoped):
+            continue
+        if not used_role_page and not _wellfound_fallback_title_matches(term, raw_job):
+            continue
+        url = raw_job["url"]
+        if url in seen_urls:
+            continue
+        job = dict(raw_job)
+        job["display_location"] = _wellfound_display_location(
+            loc, job.get("locations") or [], job.get("accepted") or [], page_scoped)
+        job["fallback_description"] = _wellfound_listing_summary(
+            job.get("title", ""), job.get("company", ""), job["display_location"])
+        candidates.append(job)
+        seen_urls.add(url)
+    if not candidates:
+        return []
+    candidates.sort(key=lambda j: (j.get("ts") or 0.0), reverse=True)
+    chosen = candidates[:max_results]
+    try:
+        detail_cap = max(int(WELLFOUND_MAX_DETAILS), 0)
+    except (TypeError, ValueError):
+        detail_cap = 0
+    detail_budget = min(len(chosen), detail_cap)
+    out: list[dict] = []
+    detail_failed_streak = 0
+    for idx, cand in enumerate(chosen):
+        rec = None
+        if idx < detail_budget and detail_failed_streak < _WELLFOUND_DETAIL_FAILURE_STOP:
+            posting = _wellfound_detail_posting(cand["url"])
+            if posting:
+                detail_failed_streak = 0
+                rec = _wellfound_record_from_detail(posting, cand, loc, term)
+            else:
+                detail_failed_streak += 1
+        if rec is None:
+            rec = _wellfound_record_from_listing(cand, loc, term)
+        out.append(rec)
+    return out
+
+
+def collect_wellfound(records, stats, terms, loc: LocationTarget, results_wanted: int):
+    clear_wellfound_cache()
+    for term in terms:
+        log.info("[wellfound] %s", term)
+        t0 = time.time()
+        new, err = [], ""
+        try:
+            new = connect_wellfound(term, loc, results_wanted)
+        except Exception as exc:  # noqa: BLE001 - one broken source must not stop the run
+            err = f"{type(exc).__name__}: {exc}"
+            log.warning("  failed: %s", err)
+        secs = time.time() - t0
+        if not err:
+            records.extend(new)
+            log.info("  -> %d jobs", len(new))
+        stats.append({"phase": "wellfound", "source": WELLFOUND_SOURCE, "term": term,
+                      "location": loc.display, "count": len(new),
+                      "seconds": round(secs, 1), "error": err, "warnings": 0})
+
+
 # Pluggable local source registry: add ("Display name", function) for a country.
 # A connector has signature (term: str, loc: LocationTarget, limit: int) -> list[dict]
 # and returns records created with make_record(...).
@@ -6166,7 +6986,8 @@ JOBSPY_SITE_CHOICES = {"indeed", "linkedin", "google", "glassdoor"}
 def parse_args(argv=None):
     p = argparse.ArgumentParser(
         prog="test_search.py",
-        description="Resume-driven job search across JobSpy sites and local job boards.",
+        description=("Resume-driven job search across JobSpy sites, local job boards "
+                     "and Wellfound."),
     )
     p.add_argument("--resume", action="append", metavar="PATH_OR_LABEL",
                    help="Resume file or label to use. Repeatable or comma-separated. "
@@ -6179,6 +7000,8 @@ def parse_args(argv=None):
                    help="JobSpy sites to use (indeed, linkedin, google, glassdoor). "
                         "Use 'none' to skip JobSpy, or 'all' for the defaults.")
     p.add_argument("--no-local", action="store_true", help="Skip local job-board connectors.")
+    p.add_argument("--no-wellfound", action="store_true",
+                   help="Skip Wellfound (wellfound.com) startup job pages.")
     p.add_argument("--results", type=int, default=RESULTS_PER_SEARCH, metavar="N",
                    help=f"Results wanted per term per source (default {RESULTS_PER_SEARCH}).")
     p.add_argument("--hours", type=int, default=HOURS_OLD, metavar="N",
@@ -6250,7 +7073,8 @@ def _flatten_resume_args(values: list[str] | None) -> list[str] | None:
 def build_search_info(profile: Profile, terms: list[str], loc: LocationTarget,
                       sites: list[str], local_names: list[str], stats: list[dict],
                       raw_count: int, df, generated_at: str, target_languages=None,
-                      translated_map=None, query_terms=None, translation_note: str = ""):
+                      translated_map=None, query_terms=None, translation_note: str = "",
+                      wellfound_enabled: bool = True):
     allowed = allowed_languages(profile, target_languages=target_languages)
     if allowed is None:
         lang_text = "all languages"
@@ -6284,6 +7108,7 @@ def build_search_info(profile: Profile, terms: list[str], loc: LocationTarget,
         ("Inferred roles", ", ".join(profile.roles[:MAX_INFERRED_TERMS])),
         ("JobSpy sites planned", ", ".join(sites) or "none"),
         ("Local sources planned", ", ".join(local_names) or "none"),
+        ("Wellfound planned", "enabled" if wellfound_enabled else "disabled"),
         ("Postings collected", raw_count),
         ("Postings after de-duplication / filters", len(df)),
         ("Potentially scam", int((df["scam_label"] == "POTENTIALLY SCAM").sum())),
@@ -6401,7 +7226,8 @@ def main(argv=None):
             log.warning("Not available for %s with JobSpy: %s", loc.country_name, ", ".join(dropped))
     local_connectors = [] if args.no_local else LOCAL_CONNECTORS.get(loc.country_key, [])
     local_names = [name for name, _fn in local_connectors]
-    if not jobspy_sites and not local_connectors:
+    wellfound_on = not args.no_wellfound
+    if not jobspy_sites and not local_connectors and not wellfound_on:
         log.error("No job sources are available for %s with the current settings.", loc.display)
         return 1
     n_searches = len(query_terms) * len(jobspy_sites)
@@ -6409,8 +7235,9 @@ def main(argv=None):
         log.info("Commute ring: within %g km of %s (ring place names also match local boards)",
                  loc.within_km, loc.city)
     log.info("Target: %s | terms: %s", loc.display_ext, ", ".join(query_terms))
-    log.info("Sources: JobSpy=%s (%d searches) | local=%s",
-             ", ".join(jobspy_sites) or "none", n_searches, ", ".join(local_names) or "none")
+    log.info("Sources: JobSpy=%s (%d searches) | local=%s | Wellfound=%s",
+             ", ".join(jobspy_sites) or "none", n_searches,
+             ", ".join(local_names) or "none", "on" if wellfound_on else "off")
     log.info("Press Ctrl+C at any time to stop and keep what was collected.")
 
     # 4. Collect
@@ -6419,6 +7246,8 @@ def main(argv=None):
     try:
         collect_jobspy(records, stats, query_terms, loc, RESULTS_PER_SEARCH, jobspy_sites)
         collect_local(records, stats, query_terms, loc, RESULTS_PER_SEARCH, local_connectors)
+        if wellfound_on:
+            collect_wellfound(records, stats, query_terms, loc, RESULTS_PER_SEARCH)
     except KeyboardInterrupt:
         log.warning("Interrupted - processing what was collected so far.")
     log_collection_summary(stats)
@@ -6461,6 +7290,7 @@ def main(argv=None):
         target_languages=target_langs, translated_map=translated_map,
         query_terms=query_terms,
         translation_note=("" if translate_on else "off (--no-translate)"),
+        wellfound_enabled=wellfound_on,
     )
     dashboard_path = OUTPUT_DIR / f"jobs_dashboard_{stamp}.html"
     info_rows.append(("Dashboard", str(dashboard_path)))

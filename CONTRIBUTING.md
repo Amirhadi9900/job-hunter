@@ -1,8 +1,8 @@
 # Contributing to Job Hunter
 
 Thanks for your interest in improving Job Hunter. Contributions of all sizes are
-welcome: bug reports, documentation fixes, new glossary entries, new local job
-board connectors, and focused pull requests.
+welcome: bug reports, documentation fixes, new glossary entries, new local or
+global job-board connectors, and focused pull requests.
 
 ## Before you start
 
@@ -38,8 +38,10 @@ python -m unittest discover -s tests -v
 ```
 
 If you add a source connector, parser, flag rule, or scoring change, add or
-update an offline test that does not depend on live job boards. Live searches
-change daily and are not used by the automated tests.
+update an offline test that does not depend on live job boards. Mock
+`polite_get()`/connectors and use synthetic HTML, JSON-LD or JSON fixtures;
+the suite must never make real network requests. Live searches change daily
+and are not used by the automated tests.
 
 ## Adding a local job-board connector
 
@@ -52,6 +54,27 @@ change daily and are not used by the automated tests.
    for HTML pages, or call a documented public API with `_get_json()`.
 4. Register `("Display name", connector)` in `LOCAL_CONNECTORS[country_key]`.
 5. Add a unit test using saved/offline HTML or JSON fixtures.
+
+## Wellfound (global connector)
+
+Wellfound is built into `test_search.py` (see the `# --- Global: Wellfound`
+section) and is enabled for every country by default; `--no-wellfound` skips
+it. When changing it:
+
+- Use only robots-allowed, server-rendered pages through `polite_get()`. Do not
+  add `/graphql`, `/jobs/search`, login, cookie or Cloudflare-bypass logic.
+- Keep role mapping deterministic: only verified slugs belong in
+  `WELLFOUND_ROLE_SLUGS`, with synonyms in `WELLFOUND_ROLE_ALIASES`. Unmapped
+  terms should use location pages plus the local title-token filter instead of
+  guessing role URLs.
+- Listing parsing reads `__NEXT_DATA__` Apollo data plus card company links/logo
+  alt text; detail enrichment reads schema.org `JobPosting` JSON-LD. Keep
+  `WELLFOUND_MAX_DETAILS`, page caches and the failure circuit breaker in mind.
+- Update `WellfoundConnectorTests` in `tests/test_smoke.py` with synthetic
+  `__NEXT_DATA__`/JSON-LD HTML and mocked `polite_get()`; never commit live
+  responses, cookies or saved pages containing personal data.
+- Update the README's "Wellfound (global)" section when behavior, caps,
+  fallbacks or flags change.
 
 ## Adding translations
 

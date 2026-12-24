@@ -47,7 +47,7 @@ The pipeline has eight stages:
 2. **Analyse** - reads the resume(s) and infers target job titles, skills, focus keywords and seniority wording. It is profession-agnostic (healthcare, trades, sales, education, IT, ...).
 3. **Confirm** - proposes search terms; press Enter to accept or type your own (skipped with `--terms`).
 4. **Location** - asks for a city (that city only) or a country (nationwide) from a catalogue of major European cities, including the UK and Switzerland (skipped with `--location`).
-5. **Search** - collects postings from Indeed, LinkedIn, Google Jobs and Glassdoor via JobSpy (where each site is available for the country) plus dedicated local connectors: Jobly (Finland), JobTech/Arbetsförmedlingen (Sweden), NAV Arbeidsplassen (Norway) and jobs.ch (Switzerland). Search terms are expanded into local-language translations when available.
+5. **Search** - collects postings from Indeed, LinkedIn, Google Jobs and Glassdoor via JobSpy (where each site is available for the country), dedicated local connectors - Jobly (Finland), JobTech/Arbetsförmedlingen (Sweden), NAV Arbeidsplassen (Norway) and jobs.ch (Switzerland) - plus Wellfound (wellfound.com) startup job pages for every country. Search terms are expanded into local-language translations when available.
 6. **Clean** - normalises, de-duplicates, filters by language and resume relevance, checks Finnish-language requirements, detects seniority and remote work mode, scores scam risk and company plausibility, and detects ghost-job signals with the persistent tracker.
 7. **Match** - scores every posting against each resume (TF-IDF wording similarity plus skill coverage) and computes a weighted "worth your time" apply score.
 8. **Export** - formatted Excel workbook, full CSV, shortlist CSV, text report, terminal summary and a self-contained offline HTML dashboard. The persistent application tracker is updated along the way.
@@ -68,7 +68,7 @@ You can stop any time with **Ctrl+C**: whatever has been collected so far is sti
 ## Highlights
 
 - **Resume-first, any profession**: roles, skills and keywords are derived from your CV, not from a hardcoded job list. An optional built-in skill lexicon (81 mostly tech skills) adds extra coverage for tech resumes.
-- **Multi-source search**: JobSpy sites plus local boards with public APIs or schema.org HTML parsing, all normalised into one record format.
+- **Multi-source search**: JobSpy sites, local boards with public APIs or schema.org HTML parsing, and Wellfound startup-job pages (embedded `__NEXT_DATA__` listings plus schema.org JSON-LD details), all normalised into one record format.
 - **33 countries, 448 cities**: accent- and alias-tolerant location lookup, country-wide or city-only search, plus a configurable commute ring around a city.
 - **Multilingual**: language detection, configurable language filters, a built-in 39-term search glossary, automatic term translation for the target country's languages, and a `--translations` JSON file for your own vocabulary.
 - **Noise reduction**: de-duplication across sources, relevance filtering, seniority detection, and a Finnish-language requirement check.
@@ -77,7 +77,7 @@ You can stop any time with **Ctrl+C**: whatever has been collected so far is sti
 - **Remote track**: classifies each posting as Remote, Hybrid or On-site, ignores negated phrases, and keeps remote jobs even when they lie outside a commute ring.
 - **Persistent application tracker**: remembers postings across runs, marks new vs. returning jobs, keeps status history, and can be updated from the command line without re-running a search.
 - **Offline dashboard**: one HTML file with inline CSS/JS, no CDN and no network calls; works in light/dark mode and on mobile; lets you mark statuses and export the tracker JSON.
-- **Deterministic, offline tests**: a 15-test smoke suite with synthetic resumes and postings that never contacts a job board.
+- **Deterministic, offline tests**: a 22-test smoke suite with synthetic resumes, postings and HTML/JSON-LD fixtures that never contacts a job board.
 
 ---
 
@@ -161,7 +161,7 @@ The script will:
 2. print inferred roles, skills and focus areas;
 3. propose search terms - press **Enter** to accept, or type your own comma-separated terms;
 4. ask for a **city** (e.g. `Helsinki`) or **country** (e.g. `Finland`, `Switzerland`, `United Kingdom`). Type `list` to see every supported country and major city, or `list <country>` for one country;
-5. collect, score and export. Expect live runs to take several minutes because the tool deliberately pauses between requests (4 s between JobSpy searches, about 1.5-2.5 s between local-board calls).
+5. collect, score and export. Expect live runs to take several minutes because the tool deliberately pauses between requests (4 s between JobSpy searches, about 1.5-2.5 s between local-board and Wellfound HTML requests).
 
 ### 3. Or run non-interactively
 
@@ -176,13 +176,17 @@ python test_search.py \
   --output-dir output
 ```
 
-If you want to skip JobSpy entirely and rely on the country's local board(s), use `--sites none` (local connectors still run; add `--no-local` to disable those too):
+If you want to skip JobSpy entirely and rely on the country's local board(s) plus Wellfound, use `--sites none` (local connectors and Wellfound still run; add `--no-local` to skip local boards and `--no-wellfound` to skip Wellfound):
 
 ```bash
+# Local boards + Wellfound, no JobSpy
 python test_search.py --resume "Jane Doe - Nurse CV.txt" --location Helsinki --terms "registered nurse" --sites none --output-dir output
+
+# Wellfound only
+python test_search.py --resume "Jane Doe - Nurse CV.txt" --location Helsinki --terms "registered nurse" --sites none --no-local --output-dir output
 ```
 
-If every source is disabled and the country has no local connector, the script reports that no sources are available and exits with code 1.
+Wellfound is a global source and stays enabled for every country by default. The "no sources available" error only occurs when JobSpy and local boards are unavailable or disabled **and** `--no-wellfound` is passed; the script then exits with code 1.
 
 ### 4. Where files go
 
@@ -197,7 +201,7 @@ resume(s) ─▶ analysis ─▶ confirmed terms ─▶ location ─▶ multilin
                                                               │
         ┌─────────────────────────────────────────────────────┘
         ▼
-  JobSpy sites (Indeed / LinkedIn / Google / Glassdoor)  +  local boards
+  JobSpy sites (Indeed / LinkedIn / Google / Glassdoor) + local boards + Wellfound
         │
         ▼
   normalise ─▶ de-duplicate ─▶ language filter ─▶ relevance filter
@@ -212,10 +216,10 @@ resume(s) ─▶ analysis ─▶ confirmed terms ─▶ location ─▶ multilin
   Excel + CSVs + text report + self-contained HTML dashboard + terminal summary
 ```
 
-- **Progress and warnings** go to stderr via Python logging (timestamped lines such as `[1/8] indeed | registered nurse` and per-source counts).
+- **Progress and warnings** go to stderr via Python logging (timestamped lines such as `[1/8] indeed | registered nurse`, `[wellfound] registered nurse` and per-source counts).
 - **Ctrl+C during collection** is caught: already-collected postings continue through cleaning, scoring and export.
 - **Nothing collected** or **everything filtered out** results in an error message and exit code 1; no empty reports are written.
-- **Source failures do not stop the run.** Failed queries are recorded in source diagnostics; a JobSpy site is disabled for the rest of the run after two consecutive failed queries (`SITE_DISABLE_AFTER = 2`).
+- **Source failures do not stop the run.** Failed queries are recorded in source diagnostics; a JobSpy site is disabled for the rest of the run after two consecutive failed queries (`SITE_DISABLE_AFTER = 2`), and Wellfound stops issuing HTML requests after four consecutive failed fetches (see [Wellfound (global)](#wellfound-global)).
 
 ---
 
@@ -259,7 +263,7 @@ Matching is explained under [Matching and scores](#matching-and-scores).
 
 ## Locations and the catalogue
 
-- A **city** target searches that city only. A **country** target is nationwide (the country name is passed to search sources, so postings from any city in that country can appear).
+- A **city** target searches that city only. A **country** target is nationwide (the country name is passed to search sources, so postings from any city in that country can appear). Wellfound follows the same split using its city/country location pages and strict local filtering when it falls back to a country or `/jobs` page (see [Wellfound (global)](#wellfound-global)).
 - Lookup is accent-, case- and punctuation-insensitive and understands local aliases such as `Köbenhavn`, `Praha`, `Warszawa`, `Roma`, `Milano`, `Den Haag`, `Lisboa`, `Beograd`, `Athina`, `Kyiv`/`Kiev`, `Bruxelles`/`Brussel`.
 - `City, Country` is understood. You can also search a place beyond the catalogue by entering `Any City, Known Country` in that form (for example `Kemi, Finland`).
 - `--list-locations [FILTER]` prints supported countries and their cities and exits. `FILTER` can be a country name, city name or partial country name.
@@ -267,7 +271,7 @@ Matching is explained under [Matching and scores](#matching-and-scores).
 
 ### Complete country catalogue (33 countries, 448 cities)
 
-`JobSpy sites` shows the sites actually planned for that country; `Local language(s)` are the non-English languages used for translation and the language filter; `Local connector` lists the dedicated board(s) registered for that country.
+`JobSpy sites` shows the sites actually planned for that country; `Local language(s)` are the non-English languages used for translation and the language filter; `Local connector` lists the dedicated board(s) registered for that country. Wellfound is a global connector, so it is enabled for every country and is not repeated in the table.
 
 | Country | Cities | Local language(s) | JobSpy sites | Local connector |
 |---|---:|---|---|---|
@@ -310,6 +314,7 @@ Notes:
 - **Indeed via JobSpy** is available in 22 of the 33 countries. In the other 11 (Bulgaria, Croatia, Cyprus, Estonia, Iceland, Latvia, Lithuania, Malta, Serbia, Slovakia, Slovenia) the script uses LinkedIn and Google Jobs (none of those 11 has a local connector).
 - **Glassdoor** is only enabled for 10 countries: Austria, Belgium, France, Germany, Ireland, Italy, Netherlands, Spain, Switzerland and the United Kingdom.
 - **LinkedIn** and **Google Jobs** are enabled for every catalogue country.
+- **Wellfound** is a global connector: it is planned for every catalogue country by default, independently of the `Local connector` column, and is skipped with `--no-wellfound`.
 - Run `python test_search.py --list-locations` (or `--list-locations Finland`) for the full city list.
 
 ---
@@ -330,7 +335,7 @@ The script uses [`python-jobspy`](https://pypi.org/project/python-jobspy/) throu
 Details:
 
 - `--sites` accepts a comma/semicolon/whitespace-separated list of `indeed`, `linkedin`, `google`, `glassdoor`; `all` means the defaults; `none`, `off` or `disabled` skips JobSpy entirely. Unknown names exit with an error. Sites not available for the chosen country are warned about and dropped from the plan.
-- `--no-local` skips the local connectors. It is possible to combine `--sites none` with local connectors enabled (for example Finland/Sweden/Norway/Switzerland).
+- `--no-local` skips the local connectors. It is possible to combine `--sites none` with local connectors and/or Wellfound enabled (for example Finland/Sweden/Norway/Switzerland with local boards, or Wellfound-only with `--sites none --no-local`).
 - Each JobSpy query requests `RESULTS_PER_SEARCH` results (default 40) and passes `hours_old` (default 720 hours / 30 days).
 - Failed queries are retried up to 2 times with a 6 s × attempt backoff. A site that fails twice in a row is disabled for the rest of the run (its remaining queries are recorded as skipped).
 - Requests are deliberately spaced: `DELAY_SECONDS = 4` plus a random 0-2 s between JobSpy searches.
@@ -349,12 +354,30 @@ These are dedicated, country-specific connectors that return the same record str
 
 All local connectors accept `--within KM` through `city_matches(...)`: a posting matches if its text mentions the target city, a local alias, or (with `--within`) any known ring place name, unless it explicitly names another country.
 
+### Wellfound (global)
+
+Wellfound (`wellfound.com`) is a global startup-job source registered for **every** country in the catalogue. It is enabled by default and disabled with `--no-wellfound`; it is not affected by `--no-local`.
+
+- **Source label:** `wellfound` (records, `search_info`, source diagnostics, dashboard filter, CSVs and Excel).
+- **Robots-allowed server-rendered pages only:** the connector uses `polite_get(url)` on `/role/l/<role>/<location>`, `/location/<location>` and `/jobs` listing pages plus `/jobs/<id>-<slug>` detail pages. It does **not** call Wellfound's `/graphql` endpoint (Cloudflare-protected), does **not** use the login/client-rendered `/jobs/search` page (disallowed in `robots.txt`), and does not bypass logins, cookies or bot checks.
+- **Listing parsing:** listing pages embed a `__NEXT_DATA__` JSON blob. The connector reads `props.pageProps.apolloState.data` entries whose keys start with `JobListingSearchResult:` (role/location pages) or `JobListing:` (the `/jobs` page) and extracts id, title, slug, `primaryRoleTitle`, `locationNames`, `acceptedRemoteLocationNames`, `remote` and `liveStartAt`. Company names come from the Apollo `Startup`/company reference when present (the `/jobs` page stores `Startup:<id>` references) or from the server-rendered result cards: grouped cards share one `/company/<slug>` link, and logo-only rows (common on `/jobs`) use the image alt text ending in `company logo`.
+- **Role pages:** terms are mapped deterministically to verified role slugs using `WELLFOUND_ROLE_SLUGS` and `WELLFOUND_ROLE_ALIASES` (for example `Senior Software Engineer` -> `software-engineer`, `Full-Stack Developer` -> `full-stack-developer`, `Frontend Developer` -> `frontend-engineer`, `DevOps Engineer` -> `devops-engineer`, `Senior Product Designer` -> `product-designer`, `AI Engineer` -> `artificial-intelligence-engineer`). Seniority/remote/work-time modifiers are stripped and common plurals normalised before lookup. Unmapped terms (for example `registered nurse`) never probe guessed role URLs; they use the location-wide page with a local title/primary-role token filter instead (generic tokens such as `engineer`, `senior`, `manager`, `coordinator` are ignored when the term has a more specific token). The same title filter applies whenever results come from a location or `/jobs` page, including when an intended role page fails validation.
+- **Location slugs:** city and country names are normalised to lowercase hyphenated slugs (`St. Gallen` -> `st-gallen`, `The Hague` -> `the-hague`, `United Kingdom` -> `united-kingdom`). A city target tries `/role/l/<role>/<city>` (when a role slug exists), then `/location/<city>`, then `/location/<country>` if the city page fails or does not validate, then `/jobs`. A country target tries `/role/l/<role>/<country>`, then `/location/<country>`, then `/jobs`.
+- **Page validation and fallback:** a role or location page is accepted only when its `pageProps.location` matches the requested slug. If the request fails or the page does not confirm the location, the connector moves to the next fallback; `/jobs` is used only if it contains listings. Role and location pages that validate are treated as scoped to the requested place (remote jobs restricted to other countries are still dropped; see below). The country fallback page and `/jobs` are **not** page-scoped, so they get strict local filtering: for a country target, non-remote jobs must name the target country or one of its catalogue cities; for a city target, they must match the city, a local alias, or (with `--within`) a known ring place name. On non-scoped pages, a remote job with `acceptedRemoteLocationNames` must match one of those names against the target or a broad remote area; without an accepted scope, its location names must match the target.
+- **Remote scope:** a remote job with `acceptedRemoteLocationNames` is kept only when one of those names matches the target location/country/ring or a broad remote area (`worldwide`, `anywhere`, `global`, `everywhere`, `remote`, `europe`, `european union`, `eu`, `eea`, `european economic area`). Remote jobs restricted to other countries (for example `United States` for a Finland target) are dropped even when they appear on a location page. When a remote job's accepted scope covers the target country but its listed office location is in a foreign city, the record is labelled with the target country rather than the foreign city.
+- **Place matching:** names are compared by normalised comma/slash-separated components as well as the full string, so `New York City` does not match `York` in the UK, and `Munich` does not count as `Berlin`.
+- **Staleness:** listings carry `liveStartAt` (epoch seconds or milliseconds; ISO strings are also accepted). Jobs older than `--hours` (`HOURS_OLD`, default 720) are dropped before details are fetched. Missing timestamps are kept with an empty posting date.
+- **Selection:** candidates are de-duplicated by URL, sorted newest first (`liveStartAt`), and capped at `--results` (`RESULTS_PER_SEARCH`) per term.
+- **Detail enrichment:** up to `WELLFOUND_MAX_DETAILS` (default 10) detail pages per term are fetched for the selected candidates. The connector parses `schema.org/JobPosting` JSON-LD for title, company (`hiringOrganization`), description, `jobBenefits` (appended as `Benefits: ...` when not already in the description), `datePosted`, `jobLocation` and remote status (`jobLocationType: TELECOMMUTE`). If a detail page is missing, fails or is beyond the cap, the listing record is still returned with a short summary pointing to the full Wellfound ad. After two consecutive detail failures in one term, remaining candidates for that term use listing data only; a successful detail fetch resets the streak.
+- **Caching and circuit breaker:** parsed listing and detail pages are cached for the run and reused across query terms (for example an English term and its translations on the same location page). A shared failure counter resets on any successful Wellfound fetch and stops further Wellfound HTML requests after four consecutive failures. Caches and the breaker reset at the start of the next Wellfound collection (and via `clear_wellfound_cache()`). A failed term is logged and recorded in source diagnostics; it never stops other sources or terms.
+- **Record fields:** `source` is `wellfound`; `date_posted` is the first 10 characters of the detail page's `datePosted` or the listing's UTC `liveStartAt` date; `is_remote` is `True` when the listing is remote or the detail is `TELECOMMUTE`; `salary` is empty (the Wellfound listing/detail pages used here do not provide salary data); `search_term` and `search_location` identify the query and target. Standard pipeline steps (language/relevance filters, scam/quality/seniority/remote heuristics, commute filter, tracker, match/apply scores, exports and dashboard) then apply unchanged.
+
 ### Politeness, robots and diagnostics
 
-- HTML sources use `polite_get(url)`, which checks the site's `robots.txt` (cached per host, using the script's user agent) before fetching, follows a 20-second timeout, and pauses `LOCAL_DELAY_SECONDS` (1.5 s) plus a random 0-1 s after successful HTML requests.
+- HTML sources (Jobly, jobs.ch and Wellfound) use `polite_get(url)`, which checks the site's `robots.txt` (cached per host, using the script's user agent) before fetching, follows a 20-second timeout, and pauses `LOCAL_DELAY_SECONDS` (1.5 s) plus a random 0-1 s after successful HTML requests.
 - Public JSON APIs are called directly via `_get_json(...)` with the same 20-second timeout and shared polite session headers.
-- Local connector calls are separated by `LOCAL_DELAY_SECONDS` plus random 0-1 s.
-- A failure in one connector/term is logged and recorded; it never aborts the run.
+- Local connector and Wellfound calls are separated by `LOCAL_DELAY_SECONDS` plus random 0-1 s.
+- A failure in one connector/term is logged and recorded; it never aborts the run. JobSpy sites are disabled after two consecutive failed queries, and Wellfound stops fetching pages after four consecutive failed HTML requests (and stops detail fetches for a term after two consecutive detail failures).
 - Every run records per-source diagnostics: jobs collected, queries ok/failed/skipped, seconds and error messages (terminal summary + `search_info` sheet).
 
 ---
@@ -395,7 +418,7 @@ When translation is active (default, unless `--no-translate`):
    - Exact normalised matches are used first (simple plural stripping is attempted for words ending in `s`).
    - If there is no exact match, glossary phrases contained in the term are used, longest first (up to two entries), so `senior software developer` can still pick up `software developer`.
 3. At most **2 translations per language per term** are considered, and at most **6 extra query terms in total** per run (`MAX_TRANSLATIONS_PER_TERM = 2`, `MAX_TRANSLATED_TERMS = 6`). Primary translations for every target language are interleaved before secondary variants, duplicates are skipped, and the original English terms always come first.
-4. Translated terms are queried against every planned source (so `registered nurse` in Helsinki also queries `sairaanhoitaja` and `legitimerad sjuksköterska`).
+4. Translated terms are queried against every planned source (so `registered nurse` in Helsinki also queries `sairaanhoitaja` and `legitimerad sjuksköterska`). On Wellfound, translated terms have no verified English role slug, so they use the location-wide page and the title/primary-role token filter unless a translation happens to map to a role alias.
 5. Translations are also added as inflection-tolerant relevance patterns, so a Finnish or Swedish posting mentioning the translated term counts as relevant to an English resume.
 
 The `search_info` sheet and the run metadata list the query terms and the `original -> translation` mapping. `--no-translate` turns all of this off (the note `off (--no-translate)` is recorded).
@@ -439,6 +462,7 @@ Because the built-in glossary already covers many common roles, a translation fi
 - `apply_commute_filter` then drops postings with a **known** distance greater than `KM`, **except Remote postings**, which are always kept. Postings whose location cannot be mapped to a known place have an unknown distance and are kept (not dropped).
 - `distance_km` is added for every city target (even without `--within`); it is absent for country targets. For city searches, the column shows approximate distance to matched places or remains empty/NaN when unknown.
 - Local connectors filter with `city_matches(...)`, which accepts the city, its local aliases, and all known ring place names (unless the text names another country). JobSpy queries still use the city label; postings returned by those sites are kept if they fall inside the ring, are Remote, or have unknown distance.
+- Wellfound city targets trust a validated city/role page as scoped to that place; when the connector falls back to the country page or `/jobs`, it requires a direct city/alias or ring-place match, and the normal commute filter then drops postings whose resulting location is known to lie beyond the ring (remote postings are kept).
 - The text report and dashboard show the commute ring in run metadata; `search_info` records the ring radius, the number of known place names matched, and notes that remote jobs are kept.
 
 Because coordinates cover the catalogue plus a curated nearby-town list rather than every village, treat the ring as a filter for known places: obscure nearby towns may appear with an unknown distance and will be kept.
@@ -457,6 +481,7 @@ Negated phrases such as `no remote work`, `remote not possible`, `kein Homeoffic
 
 Where it is used:
 
+- Wellfound records set `is_remote` from the listing's `remote` flag or the detail page's `jobLocationType: TELECOMMUTE`; remote jobs whose accepted locations exclude the target are filtered out before the standard work-mode classifier runs.
 - Dashboard filter **Work mode** (Remote / Hybrid / On-site) and badges.
 - `remote_jobs` sheet in the Excel workbook containing all Remote postings (when any exist).
 - A **REMOTE-ELIGIBLE JOBS** section in the text report (remote and hybrid).
@@ -759,8 +784,8 @@ Sheets, in order:
 1. **`jobs`** - every kept posting, with the full column set below.
 2. **`top_matches`** - the best 50 postings (`TOP_N_EXCEL_SHEET`), same columns.
 3. **`search_info`** - run summary and source diagnostics:
-   - generated time, resume(s) used, resume language(s), language filter, location and scope (city only / city + commute ring / nationwide), search terms, query terms including translations (when different), translated terms mapping, translation note when off, commute-ring details (when set), inferred roles, JobSpy sites planned, local sources planned, postings collected, postings after de-duplication/filters, potentially scam and suspicious counts, company plausibility note count, remote/hybrid counts, worth-your-time median and how many are 60+, dashboard path, tracker file/state, ghost-job signal counts;
-   - a **SOURCE DIAGNOSTICS** table: source, jobs collected, queries ok, queries failed, queries skipped, seconds, errors.
+   - generated time, resume(s) used, resume language(s), language filter, location and scope (city only / city + commute ring / nationwide), search terms, query terms including translations (when different), translated terms mapping, translation note when off, commute-ring details (when set), inferred roles, JobSpy sites planned, local sources planned, Wellfound planned (`enabled` / `disabled`), postings collected, postings after de-duplication/filters, potentially scam and suspicious counts, company plausibility note count, remote/hybrid counts, worth-your-time median and how many are 60+, dashboard path, tracker file/state, ghost-job signal counts;
+   - a **SOURCE DIAGNOSTICS** table: source (`indeed`, `linkedin`, `google`, `glassdoor`, local connectors, `wellfound`, ...), jobs collected, queries ok, queries failed, queries skipped, seconds, errors.
 4. **`new_since_last_run`** - only when a prior tracker exists (lists postings flagged `NEW`; may be empty).
 5. **`remote_jobs`** - only when at least one posting is classified Remote.
 
@@ -808,11 +833,11 @@ The same report is printed to the terminal, followed by a summary: jobs kept vs.
 17. `match_<label>` - one per resume (non-alphanumeric characters in the label become `_`, lowercased).
 18. `scam_score` - integer scam heuristic score.
 19. `scam_flags` - `"; "`-separated reasons.
-20. `source` - `indeed`, `linkedin`, `google`, `glassdoor`, `jobly`, `jobtech_se`, `nav_no`, `jobsch`, ...
-21. `date_posted` - as provided/normalised by the source (`YYYY-MM-DD` for local APIs, source text for JobSpy).
+20. `source` - `indeed`, `linkedin`, `google`, `glassdoor`, `jobly`, `jobtech_se`, `nav_no`, `jobsch`, `wellfound`, ...
+21. `date_posted` - as provided/normalised by the source (`YYYY-MM-DD` for local APIs and Wellfound; source text for JobSpy; empty when the listing has no date).
 22. `first_seen` - `YYYY-MM-DD` first recorded (tracker on only).
-23. `salary` - JobSpy salary summary such as `3500-4500 EUR monthly` when available; empty for sources without salary data.
-24. `is_remote` - raw remote flag from the source (`True`/empty or text).
+23. `salary` - JobSpy salary summary such as `3500-4500 EUR monthly` when available; empty for local connectors and Wellfound.
+24. `is_remote` - raw remote flag from the source (`True`/empty or text; Wellfound sets `True` for remote listings or `TELECOMMUTE` detail pages).
 25. `remote_track` - `Remote`, `Hybrid` or `On-site`.
 26. `distance_km` - approximate commute distance (city targets only; empty when unknown or country target).
 27. `finnish_requirement` - `Finnish optional`, `Finnish likely required`, `Finnish mentioned`, or empty.
@@ -822,7 +847,7 @@ The same report is printed to the terminal, followed by a summary: jobs kept vs.
 31. `emails` - email text found by the source (JobSpy), if any.
 32. `search_term` - the query term that found the posting.
 33. `search_location` - the location label used for the query.
-34. `description` - plain-text description (truncated in CSV exports).
+34. `description` - plain-text description (truncated in CSV exports); Wellfound records use the detail page's JSON-LD description (plus benefits when present), or a short listing summary pointing to the job URL when no detail page is available.
 
 Columns only present when applicable are omitted from the exports (for example `is_new`/`tracker_*`/`first_seen` with `--no-tracker`, or `distance_km` for country searches). `tracker_key` is kept internally for the dashboard and is not written to Excel/CSV.
 
@@ -840,10 +865,11 @@ python test_search.py [options]
 | `--resume PATH_OR_LABEL` | Resume file or label to use. Repeatable or comma-separated. Skips the resume picker. Exits with an error if a spec cannot be found or no selected resume yields at least 200 characters. |
 | `--location CITY_OR_COUNTRY` | City (e.g. `Helsinki`) or country (e.g. `Switzerland`), plus `City, Country` forms. Skips the location prompt. Unknown values exit with suggestions. |
 | `--terms TERM1,TERM2` | Comma- or semicolon-separated search terms (cleaned, de-duplicated). Skips role confirmation. |
-| `--sites SITE1,SITE2` | JobSpy sites: `indeed`, `linkedin`, `google`, `glassdoor`; `all` for the defaults; `none` (also `off`, `disabled`) to skip JobSpy. Sites unsupported in the country are warned about and dropped. |
+| `--sites SITE1,SITE2` | JobSpy sites: `indeed`, `linkedin`, `google`, `glassdoor`; `all` for the defaults; `none` (also `off`, `disabled`) to skip JobSpy. Sites unsupported in the country are warned about and dropped. Local connectors and Wellfound are controlled separately by `--no-local` and `--no-wellfound`. |
 | `--no-local` | Skip local job-board connectors. |
+| `--no-wellfound` | Skip Wellfound (wellfound.com) startup-job pages. |
 | `--results N` | Results wanted per term per source (default 40; must be ≥ 1). |
-| `--hours N` | Only jobs from the last N hours (default 720 = 30 days; must be ≥ 1). Applied to JobSpy `hours_old` and to JobTech/NAV publication-date checks. |
+| `--hours N` | Only jobs from the last N hours (default 720 = 30 days; must be ≥ 1). Applied to JobSpy `hours_old`, JobTech/NAV publication-date checks, and Wellfound `liveStartAt`. |
 | `--output-dir DIR` | Where reports and the default tracker are written (default: `output/` next to `test_search.py`). Created if missing. |
 | `--all-languages` | Keep postings in every language. Mutually exclusive with `--english-only`. |
 | `--english-only` | Keep English postings only (plus undetectable `unknown` text while `KEEP_UNKNOWN_LANGUAGE` is true). |
@@ -863,9 +889,17 @@ python test_search.py [options]
 ### More examples
 
 ```bash
-# Country-wide search, English postings only, no local boards
+# Country-wide search, English postings only, no local boards (Wellfound still runs)
 python test_search.py --resume "cv/Data Analyst.pdf" --location Sweden \
   --terms "data analyst, business analyst" --english-only --no-local
+
+# Wellfound only (skip JobSpy and local boards)
+python test_search.py --resume "cv/Engineer.txt" --location Berlin \
+  --terms "software engineer" --sites none --no-local
+
+# Skip Wellfound and use only JobSpy sites in Finland
+python test_search.py --resume "cv/Nurse.txt" --location Helsinki \
+  --terms "registered nurse" --no-wellfound
 
 # Finland with commute ring, custom translations and a separate tracker
 python test_search.py --resume "Nurse CV" --location Helsinki --within 30 \
@@ -901,11 +935,12 @@ Most behaviour is controlled by constants near the top of `test_search.py`. CLI 
 | `DELAY_SECONDS` | `4` | Pause between JobSpy searches (+0-2 s random). |
 | `MAX_RETRIES` | `2` | Attempts per JobSpy site/query. |
 | `RETRY_BACKOFF_SECONDS` | `6` | Backoff × attempt number between retries. |
-| `LOCAL_DELAY_SECONDS` | `1.5` | Pause between local board calls / after HTML fetches (+0-1 s random). |
+| `LOCAL_DELAY_SECONDS` | `1.5` | Pause between local board / Wellfound calls and after HTML fetches (+0-1 s random). |
 | `REQUEST_TIMEOUT` | `20` | HTTP timeout in seconds. |
 | `USER_AGENT` | Chrome-like UA | Sent with requests and used for robots.txt checks. |
 | `SITE_DISABLE_AFTER` | `2` | Consecutive failed queries before a JobSpy site is skipped for the rest of the run. |
 | `JOBSCH_MAX_DETAILS` | `15` | Maximum jobs.ch detail pages fetched per term. |
+| `WELLFOUND_MAX_DETAILS` | `10` | Maximum Wellfound detail pages fetched per term (cached pages are reused across terms). |
 
 ### Sources and filters
 
@@ -955,14 +990,14 @@ Most behaviour is controlled by constants near the top of `test_search.py`. CLI 
 | `APPLY_SCAM_CAP` | `25` | Apply-score cap for `POTENTIALLY SCAM`. |
 | `APPLY_SUSPICIOUS_CAP` | `55` | Apply-score cap for `SUSPICIOUS`. |
 
-Also editable in the script: `COUNTRY_LANGUAGES`, `SEARCH_GLOSSARY`, `LOCAL_CONNECTORS`, and the location/coordinate tables. If you change scoring or flag rules, update or add offline tests in `tests/test_smoke.py`.
+Also editable in the script: `COUNTRY_LANGUAGES`, `SEARCH_GLOSSARY`, `LOCAL_CONNECTORS`, `WELLFOUND_ROLE_SLUGS`, `WELLFOUND_ROLE_ALIASES`, and the location/coordinate tables. If you change scoring or flag rules, update or add offline tests in `tests/test_smoke.py`.
 
 ---
 
 ## Privacy and security
 
 - **Local-first.** Job Hunter is a command-line script with no server component, no telemetry, no analytics, and no cloud upload. Resumes are read from your machine and never uploaded by the script.
-- **What leaves your machine:** search terms and the target location are sent to the selected job boards (JobSpy sites and local connectors). Outbound requests go only to those sources (plus their `robots.txt`). Clicking a job link opens the source site in your browser.
+- **What leaves your machine:** search terms and the target location are sent to the selected job boards (JobSpy sites, local connectors, and Wellfound's listing/detail pages). Outbound requests go only to those sources (plus their `robots.txt`). Clicking a job link opens the source site in your browser. No account, login, cookies or API key is used.
 - **Personal data stays in generated files:** resumes, tracker files, dashboards, CSVs, Excel workbooks and text reports contain personal job-search data. Keep them out of git; `.gitignore` excludes `output/`, `job_tracker.json`, `job_tracker*.json`, generated reports, `jobs_test.csv`, PDFs/Office documents, `.env*`, `translations.local.json`, logs and caches. Text/markdown resumes are not ignored globally because the repository tracks `README.md` and `requirements.txt`; keep them outside the repo when possible and review `git status` before every commit.
 - **Untrusted content.** Treat posting descriptions, HTML and links as untrusted. Scam/plausibility/ghost flags are heuristics, not guarantees. Never send money, payment details, passport/bank copies or sensitive documents to an employer without independent verification.
 - **Dashboard.** Open it locally; it is self-contained and makes no network calls except when you click a job link. Its embedded data and browser `localStorage` contain your job-search activity.
@@ -972,13 +1007,13 @@ Also editable in the script: `COUNTRY_LANGUAGES`, `SEARCH_GLOSSARY`, `LOCAL_CONN
 
 ## Limitations and responsible use
 
-- **Job boards change constantly.** Sites update HTML, APIs, anti-bot measures and country support without notice. Live tests have observed Google Jobs returning no data, LinkedIn returning HTTP 429 rate limits, Glassdoor being limited to certain countries, and Indeed results being sparse for some Finnish queries. Source diagnostics show what succeeded in each run; failures never prevent other sources from working.
-- **Respect terms and robots.** JobSpy scrapes third-party sites and local connectors fetch HTML/APIs. You are responsible for complying with each site's terms of service, robots.txt, rate limits and applicable law in your jurisdiction. The built-in delays, retries and robots checks are politeness measures, not a legal shield. Do not raise request volume to abusive levels.
+- **Job boards change constantly.** Sites update HTML, APIs, anti-bot measures and country support without notice. Live tests have observed Google Jobs returning no data, LinkedIn returning HTTP 429 rate limits, Glassdoor being limited to certain countries, and Indeed results being sparse for some Finnish queries. Wellfound has returned HTTP 403 Cloudflare "Security Check" on its `/graphql` endpoint and HTTP 429s under repeated live requests; its `/jobs/search` page needs login/client rendering and is disallowed in `robots.txt`. The connector therefore sticks to robots-allowed server-rendered role/location/`/jobs` listing pages and detail JSON-LD, and skips further Wellfound requests when pages fail repeatedly. Source diagnostics show what succeeded in each run; failures never prevent other sources from working.
+- **Respect terms and robots.** JobSpy scrapes third-party sites, local connectors fetch HTML/APIs, and the Wellfound connector fetches public listing/detail pages. You are responsible for complying with each site's terms of service, robots.txt, rate limits and applicable law in your jurisdiction. The built-in delays, retries and robots checks are politeness measures, not a legal shield. Do not raise request volume to abusive levels.
 - **Heuristics are approximate.** Scam, company plausibility, ghost-job, seniority, Finnish-requirement and remote classifications are deterministic rules, not human judgments. False positives and false negatives are expected (for example staffing agencies triggering agency wording, short postings looking suspicious, or "remote" being mentioned in a negated/unusual context).
 - **Matching is lexical.** TF-IDF similarity and skill-phrase overlap reward shared wording and recognised skills; they do not understand career level, domain nuance, or whether you would enjoy the job. The built-in skill lexicon is tech-oriented by design, while resume-extracted skills and TF-IDF work with any profession.
-- **Local-board coverage varies.** Jobly records carry a short listing summary rather than the full ad (so matching relies on title and summary); Norwegian NAV records use a short summary plus tags; JobTech and jobs.ch provide richer descriptions. Only four countries have local connectors.
-- **Location and commute distances are approximate.** The catalogue covers major cities; `--within` uses coordinates for catalogue cities and a curated nearby-town list. Postings with unrecognised locations keep an unknown distance and are not dropped by the ring filter. JobSpy queries use the city name, so some nearby postings may appear with empty `distance_km`.
-- **Dates and salaries** depend on what each source provides. Missing dates receive neutral freshness (55) instead of being penalised; Jobly/jobs.ch records may have no posted date or salary.
+- **Local-board coverage varies.** Jobly records carry a short listing summary rather than the full ad (so matching relies on title and summary); Norwegian NAV records use a short summary plus tags; JobTech and jobs.ch provide richer descriptions. Only four countries have local connectors. Wellfound is global but startup-oriented: its verified role slugs cover a curated set of mostly tech/business roles, unmapped terms rely on title-filtered location pages (which can return fewer results), and records fall back to a short listing summary when a detail page is missing or beyond the cap.
+- **Location and commute distances are approximate.** The catalogue covers major cities; `--within` uses coordinates for catalogue cities and a curated nearby-town list. Postings with unrecognised locations keep an unknown distance and are not dropped by the ring filter. JobSpy queries use the city name, so some nearby postings may appear with empty `distance_km`. Wellfound uses place-name components and remote-scope lists rather than coordinates: validated city pages are trusted as scoped, while fallback country/`/jobs` pages require an explicit city, ring-place, country-city or country match.
+- **Dates and salaries** depend on what each source provides. Missing dates receive neutral freshness (55) instead of being penalised; Jobly/jobs.ch/Wellfound records may have no posted date or salary. Wellfound uses the detail page's `datePosted` when available and otherwise the listing's UTC `liveStartAt` date.
 - **Language detection is statistical** (`langdetect`) and short postings are labelled `unknown`; keep `KEEP_UNKNOWN_LANGUAGE` enabled unless you need a strict filter.
 - **No legal, financial or employment advice.** Use the outputs as a helper for your own research.
 
@@ -992,7 +1027,7 @@ The automated suite is completely offline: it uses synthetic resumes, synthetic 
 python -m unittest discover -s tests -v
 ```
 
-Expected result on a clean install with Node.js available: **15 tests, OK** (without Node.js, 14 pass and the dashboard JS logic test is skipped; the suite still reports OK). On the development machine the suite ran 15 tests in about 7 seconds.
+Expected result on a clean install with Node.js available: **22 tests, OK** (without Node.js, 21 pass and the dashboard JS logic test is skipped; the suite still reports OK). On the development machine the suite ran 22 tests in about 13 seconds. Tests mock `polite_get`/connectors and use synthetic resumes, postings and Wellfound-shaped HTML/JSON-LD fixtures, so the suite makes no network requests.
 
 The suite (`tests/test_smoke.py`) covers:
 
@@ -1013,8 +1048,16 @@ The suite (`tests/test_smoke.py`) covers:
   - `test_cloned_ad_detection` - cloned-ad/job-farm MinHash detection.
   - `test_dashboard_is_offline_and_js_logic_passes` - single-file dashboard with no external resources, embedded payload, script escaping, and (when Node.js is available) JS logic checks for escaping, score fallback, filters, sorting and status toggling.
   - `test_export_workbook_csv_and_sheets` - workbook sheets, formatting markers, CSV headers/truncation, `search_info` diagnostics.
+- **WellfoundConnectorTests**
+  - `test_role_and_location_slugs` - verified role slug/alias mapping, seniority/plural handling, unmapped terms (`registered nurse`), and city/country/UK/Czech slug normalisation.
+  - `test_parse_page_cards_and_jobs_page_startup_refs` - `__NEXT_DATA__` listing parsing, role/location page props, grouped-card and logo-only company extraction, `/jobs` `Startup` references, URLs, dates, remote and accepted fields.
+  - `test_role_page_filtering_detail_enrichment_and_remote_scope` - role/location page validation, `HOURS_OLD` staleness cutoff, remote accepted-scope filtering, detail-page JSON-LD enrichment (title, company, description, benefits, date, location, remote), listing fallback and record fields.
+  - `test_detail_cap_cache_collect_reset_and_listing_fallback` - `WELLFOUND_MAX_DETAILS` cap, cached page/detail reuse, `collect_wellfound` cache reset and error isolation, detail failure falling back to the listing record without losing data.
+  - `test_location_fallbacks_title_filter_and_remote_areas` - unmapped-term title-token filtering, invalid role page -> city location page, invalid city -> invalid country -> `/jobs` strict filtering, city -> valid country ring filtering, remote-area scopes, place-component matching (`New York City` vs York, Munich vs Berlin) and display locations.
+  - `test_collect_stats_cache_reset_and_fetch_circuit_breaker` - per-term Wellfound stats/error isolation, cache and failure-counter reset, and the four-failure circuit breaker that stops further fetches.
+  - `test_search_info_planning_and_end_to_end_wellfound_run` - `search_info` "Wellfound planned" enabled/disabled plus diagnostics rows, a full offline `main()` run with Wellfound only (`--sites none --no-local`) and mocked `polite_get` producing the workbook, CSV and dashboard payload, and a `--no-wellfound` source-less run exiting with code 1 without network calls.
 - **EndToEndOfflineTests**
-  - `test_full_run_with_fake_connector_and_mark_command` - two full `main()` runs with a fake Finland connector, translation queries, commute ring, generated files, `--mark` update, `new_since_last_run`, second-run behavior and dashboard re-generation.
+  - `test_full_run_with_fake_connector_and_mark_command` - two full `main()` runs with a fake Finland connector (`--no-wellfound` keeps the run offline), translation queries, commute ring, generated files, `--mark` update, `new_since_last_run`, second-run behavior and dashboard re-generation.
 
 Additional checks:
 
@@ -1034,8 +1077,9 @@ Live searches are not part of automated testing because job boards change daily.
 | Resume skipped with "almost no readable text" | The PDF is probably a scanned image or encrypted. Export a text-based PDF or use a `.txt`/`.md` copy. |
 | `Could not recognise 'X'` / `Unknown location` | Use a city or country from `--list-locations`, or the `City, Country` form. Check the suggestions printed by the script. |
 | `--within KM needs a city location` | `--within` only works with city targets; choose a city or drop `--within` for country searches. |
-| `No job sources are available for ...` | You disabled both JobSpy (`--sites none`) and local boards (`--no-local`), or chose `--sites glassdoor` in a country without Glassdoor. Enable a valid source for that country. |
-| `Nothing was collected` | Check your internet connection, try other terms/sites, confirm the country supports the chosen sites, and read the source diagnostics. LinkedIn/Google may be rate-limiting. |
+| `No job sources are available for ...` | JobSpy is disabled or no selected site is available for the country, there is no local board or `--no-local` was passed, **and** `--no-wellfound` was passed. Enable a source (omit `--no-wellfound`, choose a supported `--sites` value, or drop `--no-local` in Finland/Sweden/Norway/Switzerland). |
+| Nothing or few Wellfound jobs | Wellfound only returns listings from its robots-allowed role/location/`/jobs` pages. Try an English term that maps to a verified role slug (for example `software engineer`, `data analyst`, `product designer`), use a country or major city target, and raise `--hours` if the page's listings are older. Unmapped or translated terms rely on a strict title-token filter; Cloudflare/429 blocks or empty pages count toward the four-failure stop for that run, so retry later rather than increasing request volume. |
+| `Nothing was collected` | Check your internet connection, try other terms/sites, confirm the country supports the chosen sites, and read the source diagnostics. LinkedIn/Google may be rate-limiting, and Wellfound may be returning empty/blocked pages. |
 | `Everything was filtered out` | Try `--all-languages`, fewer or broader terms, `--no-translate` to compare, a different location, or set `DROP_IRRELEVANT = False` / adjust `TARGET_LEVELS` in the script. |
 | `No postings left inside the X km commute ring` | Increase `--within` (max 200) or choose a broader location. |
 | Translations file error | Check it is valid JSON, contains a non-empty object, uses one consistent shape (term-first or language-first), and only known language codes or `*`. |
@@ -1043,20 +1087,20 @@ Live searches are not part of automated testing because job boards change daily.
 | Dashboard statuses reset after reopening or moving the HTML | Marked statuses live in browser `localStorage` until exported. Download/copy the tracker JSON and save it over the tracker path; avoid clearing browser storage. |
 | New run does not show dashboard status changes | The dashboard cannot write to disk. Use **Download tracker JSON** / **Copy JSON** and replace `<output-dir>/job_tracker.json` (or the `--tracker` path), or use `--mark`. |
 | `tracker is not valid JSON - starting fresh` | Restore a backup or let the run start a new tracker; the old file will be overwritten on save. |
-| Dashboard JS test skipped | Node.js is not on `PATH`. Install Node.js to run that optional check, or ignore the skip; the other 14 tests still run. |
+| Dashboard JS test skipped | Node.js is not on `PATH`. Install Node.js to run that optional check, or ignore the skip; the other 21 tests still run. |
 | Excel says a link is unsafe / workbook opens in protected view | URLs come from scraped job postings. Only open links you trust; the workbook itself is generated locally with `openpyxl`. |
-| Few or no results in a country | Check the availability table above; some countries only have LinkedIn and Google Jobs. Try local-language terms via `--translations` or the built-in glossary, widen `--hours`, or search a city instead of the whole country. |
+| Few or no results in a country | Check the availability table above; some countries only have LinkedIn and Google Jobs (Wellfound runs globally by default). Try local-language terms via `--translations` or the built-in glossary, widen `--hours`, or search a city instead of the whole country. |
 
 ---
 
 ## Contributing, security, license and credits
 
-- **Contributing**: see [`CONTRIBUTING.md`](CONTRIBUTING.md) for setup, tests, adding a local connector or glossary entries, and the pull-request checklist. Bug reports and focused PRs are welcome. Never paste resumes, real tracker files, generated outputs or other personal data into issues or PRs.
+- **Contributing**: see [`CONTRIBUTING.md`](CONTRIBUTING.md) for setup, tests, adding a local or Wellfound connector or glossary entries, and the pull-request checklist. Bug reports and focused PRs are welcome. Never paste resumes, real tracker files, generated outputs or other personal data into issues or PRs.
 - **Security**: see [`SECURITY.md`](SECURITY.md) for private vulnerability reporting and data-handling guidance.
 - **License**: [PolyForm Noncommercial License 1.0.0](LICENSE) © 2026 Amirhadi9900. Free for personal and other noncommercial use; selling, resale or other commercial use requires a separate license granted by the author. Commercial licensing inquiries: contact [@Amirhadi9900](https://github.com/Amirhadi9900) via GitHub.
 - **Repository**: <https://github.com/Amirhadi9900/job-hunter>
 - **Author**: [Amirhadi9900](https://github.com/Amirhadi9900)
 
-Built with open-source libraries: [python-jobspy](https://pypi.org/project/python-jobspy/), [pandas](https://pandas.pydata.org/), [NumPy](https://numpy.org/), [Requests](https://requests.readthedocs.io/), [Beautiful Soup](https://www.crummy.com/software/BeautifulSoup/), [langdetect](https://pypi.org/project/langdetect/), [openpyxl](https://openpyxl.readthedocs.io/), [pypdf](https://pypdf.readthedocs.io/) and [scikit-learn](https://scikit-learn.org/). Thanks also to the public job-board APIs and sites that make searching possible: Jobly, JobTech Dev / Arbetsförmedlingen, NAV Arbeidsplassen and jobs.ch.
+Built with open-source libraries: [python-jobspy](https://pypi.org/project/python-jobspy/), [pandas](https://pandas.pydata.org/), [NumPy](https://numpy.org/), [Requests](https://requests.readthedocs.io/), [Beautiful Soup](https://www.crummy.com/software/BeautifulSoup/), [langdetect](https://pypi.org/project/langdetect/), [openpyxl](https://openpyxl.readthedocs.io/), [pypdf](https://pypdf.readthedocs.io/) and [scikit-learn](https://scikit-learn.org/). Thanks also to the public job-board APIs and sites that make searching possible: Jobly, JobTech Dev / Arbetsförmedlingen, NAV Arbeidsplassen, jobs.ch and Wellfound.
 
 Job Hunter is an independent tool and is not affiliated with or endorsed by any job board or the libraries listed above. Use it responsibly and in accordance with each site's terms.
