@@ -376,7 +376,7 @@ Wellfound (`wellfound.com`) is a global startup-job source registered for **ever
 
 - HTML sources (Jobly, jobs.ch and Wellfound) use `polite_get(url)`, which checks the site's `robots.txt` (cached per host, using the script's user agent) before fetching, follows a 20-second timeout, and pauses `LOCAL_DELAY_SECONDS` (1.5 s) plus a random 0-1 s after successful HTML requests.
 - Public JSON APIs are called directly via `_get_json(...)` with the same 20-second timeout and shared polite session headers.
-- Local connector and Wellfound calls are separated by `LOCAL_DELAY_SECONDS` plus random 0-1 s.
+- Local connector calls are separated by `LOCAL_DELAY_SECONDS` plus random 0-1 s. Wellfound listing and detail requests are sequential and paced by `polite_get`'s post-success pause; cached pages make no request.
 - A failure in one connector/term is logged and recorded; it never aborts the run. JobSpy sites are disabled after two consecutive failed queries, and Wellfound stops fetching pages after four consecutive failed HTML requests (and stops detail fetches for a term after two consecutive detail failures).
 - Every run records per-source diagnostics: jobs collected, queries ok/failed/skipped, seconds and error messages (terminal summary + `search_info` sheet).
 

@@ -1083,6 +1083,20 @@ class WellfoundConnectorTests(unittest.TestCase):
         self.assertEqual(listing_by_id["201"]["url"],
                          "https://wellfound.com/jobs/201-registered-nurse")
 
+        # Timestamp parsing: the first valid positive timestamp wins; zero,
+        # negative, non-finite or overflowing values fall through to later keys.
+        expected_ts = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc).timestamp()
+        self.assertEqual(m._wellfound_timestamp(
+            {"liveStartAt": 0, "publishedAt": "2026-12-01T12:00:00Z"}), expected_ts)
+        self.assertEqual(m._wellfound_timestamp(
+            {"liveStartAt": "0", "liveStartDate": -5, "publishedAt": 10**400,
+             "createdAt": int(expected_ts * 1000)}), expected_ts)
+        self.assertEqual(m._wellfound_timestamp(
+            {"liveStartAt": float("nan"), "publishedAt": float("inf"),
+             "createdAt": "2026-12-01T12:00:00+00:00"}), expected_ts)
+        self.assertEqual(m._wellfound_timestamp(
+            {"liveStartAt": "", "createdAt": "not-a-date"}), 0.0)
+
     def test_role_page_filtering_detail_enrichment_and_remote_scope(self):
         loc = m.parse_location_input("Helsinki")
         loc.within_km = 30.0

@@ -4456,19 +4456,29 @@ def _wellfound_timestamp(raw: dict) -> float:
         if isinstance(v, bool) or v is None:
             continue
         if isinstance(v, (int, float)):
-            ts = float(v)
+            try:
+                ts = float(v)
+            except (OverflowError, ValueError):
+                continue
+            if not math.isfinite(ts) or ts <= 0:
+                continue
             return ts / 1000.0 if ts > 1e11 else ts
         s = str(v).strip()
         if re.fullmatch(r"\d+(?:\.\d+)?", s):
             ts = float(s)
+            if not math.isfinite(ts) or ts <= 0:
+                continue
             return ts / 1000.0 if ts > 1e11 else ts
         try:
             dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
             if dt.tzinfo is None:
                 dt = dt.replace(tzinfo=timezone.utc)
-            return dt.timestamp()
-        except ValueError:
+            ts = dt.timestamp()
+        except (OverflowError, OSError, ValueError):
             continue
+        if not math.isfinite(ts) or ts <= 0:
+            continue
+        return ts
     return 0.0
 
 
