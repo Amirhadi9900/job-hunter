@@ -35,7 +35,8 @@ Everything runs on your machine from one Python script: `test_search.py`. No acc
 21. [Limitations and responsible use](#limitations-and-responsible-use)
 22. [Testing](#testing)
 23. [Troubleshooting](#troubleshooting)
-24. [Contributing, security, license and credits](#contributing-security-license-and-credits)
+24. [Feedback](#feedback)
+25. [Contributing, security, license and credits](#contributing-security-license-and-credits)
 
 ---
 
@@ -1090,6 +1091,24 @@ Live searches are not part of automated testing because job boards change daily.
 | Dashboard JS test skipped | Node.js is not on `PATH`. Install Node.js to run that optional check, or ignore the skip; the other 21 tests still run. |
 | Excel says a link is unsafe / workbook opens in protected view | URLs come from scraped job postings. Only open links you trust; the workbook itself is generated locally with `openpyxl`. |
 | Few or no results in a country | Check the availability table above; some countries only have LinkedIn and Google Jobs (Wellfound runs globally by default). Try local-language terms via `--translations` or the built-in glossary, widen `--hours`, or search a city instead of the whole country. |
+
+---
+
+## Feedback
+
+Feedback, bug reports and source suggestions are welcome via [GitHub Issues](https://github.com/Amirhadi9900/job-hunter/issues).
+
+When reporting a problem, please include:
+
+- What you ran (command/flags, country or city, and search term).
+- What happened versus what you expected.
+- The relevant error line from the terminal or source diagnostics.
+- Your Python version and operating system.
+- Whether the issue reproduces offline or only on a live job board.
+
+**Do not paste resumes/CVs, tracker files (`job_tracker.json`), generated outputs (CSVs, Excel, dashboards), credentials or other personal data into issues.** Use a minimal synthetic example or redact names, emails, phone numbers, employer details and private URLs.
+
+For security issues, follow [`SECURITY.md`](SECURITY.md). For code contributions, see [`CONTRIBUTING.md`](CONTRIBUTING.md).
 
 ---
 
